@@ -18,7 +18,7 @@ import os, struct, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ps2elf import Elf
 
-GEN_MARK = "/* Generated from the user's game files by tools/vuc.py; never commit (tools/audit_public.py checks). */\n"
+GEN_MARK = "/* Generated from the user's game files by tools/vuc.py; never commit (the publishing audit checks). */\n"
 BRANCH_OPS = {0x20, 0x21, 0x24, 0x25, 0x28, 0x29, 0x2c, 0x2d, 0x2e, 0x2f}
 
 

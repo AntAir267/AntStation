@@ -19,7 +19,7 @@ WARN    = -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-unused-l
 ORACLE_CFLAGS = -O2 -g -fno-strict-aliasing -fwrapv $(WARN) -Iruntime -Itests -DSPU2_NO_SDL
 GEN_CFLAGS = -O1 -g -fno-strict-aliasing -fwrapv $(WARN) -Wno-unused-variable -Wno-tautological-compare -Ips1/runtime -Ips1/tests
 CORE    = runtime/iopcore.c runtime/iop_kernel.c runtime/iop_kernel_hw.c runtime/iop_kernel_libs.c runtime/iop_kernel_sif.c \
-          runtime/iop_kernel_cdvd.c runtime/spu2.c runtime/cd.c
+          runtime/iop_kernel_cdvd.c runtime/spu2.c runtime/cd.c runtime/iofs.c
 TOOLS   = ps1/tools/psxc.py ps1/tools/insncheck.py
 HDRS    = ps1/runtime/cpu.h ps1/tests/insn_check.h
 

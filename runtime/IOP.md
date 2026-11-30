@@ -30,7 +30,7 @@ either cover differently (iop_test.c) or did not port (the F9 summary).
 ## HLE libraries (export numbers as ps2sdk's tables)
 sysmem 4-10,14; loadcore 4-7,12,27; intrman 4-9,17,18,23; thbase 4-46 (all of 1.1 plus 42-46);
 thsemap 4-9,11,12; thevent 4-14; thmsgbx 4-9; thfpool 4-9; sysclib 4-8,10-17,19-23,25,27-30,32,34,36,38,40,41;
-stdio 4,6,7; vblank 4-9; timrman 4-8,10,11,16; dmacman 16,17,28,32-35; heaplib 4-7; ioman 4-8 (cdrom0: only);
+stdio 4,6,7; vblank 4-9; timrman 4-8,10,11,16; dmacman 16,17,28,32-35; heaplib 4-7; ioman 4-18,25-31,34 (over runtime/iofs.c: cdrom0: and layer devices such as python2's hdd0:/pfsN:; 20/21 AddDrv/DelDrv, 32/33 symlink/readlink not provided);
 sifman 4-8,23,24,29,32; sifcmd 4,6-8,10-25,28,29. cdvdman 4-15,28,37,75 (iop_kernel_cdvd.c, below). A library a loaded module exports (libsd, modhsyn, modmidi)
 links module to module. Anything else answers 0 and is listed by iop_missing_*() (the harness prints it).
 

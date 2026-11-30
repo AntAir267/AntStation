@@ -79,7 +79,7 @@ typedef struct IopThread {
 } IopThread;
 
 enum { IOP_JOB_NONE, IOP_JOB_HARD_TIMER, IOP_JOB_ALARM, IOP_JOB_DELETE_THREAD, IOP_JOB_DELAY_WAKE, IOP_JOB_SPU_TICK,
-       IOP_JOB_DMA_DONE, IOP_JOB_SIF_DMA_CALLBACK, IOP_JOB_SIF_REPLY, IOP_JOB_VBLANK, IOP_JOB_CD_READ, IOP_JOB_COUNT };
+       IOP_JOB_DMA_DONE, IOP_JOB_SIF_DMA_CALLBACK, IOP_JOB_SIF_REPLY, IOP_JOB_VBLANK, IOP_JOB_CD_READ, IOP_JOB_USB, IOP_JOB_COUNT };
 typedef struct IopJob { u32 kind, a, b, c, d; } IopJob;
 typedef void (*IopJobFn)(const IopJob *j);
 void iop_register_job(u32 kind, IopJobFn fn);
@@ -127,6 +127,8 @@ void iop_install_libraries(void);
 void iop_install_sif(void);
 /* iop_kernel_cdvd.c: cdvdman over cd.c's disc image */
 void iop_install_cdvd(void);
+/* a layer's own IOP libraries (python2's usbd): installed again after every core reset, after the built-in ones */
+void iop_add_installer(void (*install)(void));
 int iop_cdvd_busy(void);
 u32 iop_cdvd_mmode(void);
 u32 iop_cdvd_sectors_read(void);

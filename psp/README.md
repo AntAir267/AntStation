@@ -256,7 +256,7 @@ same one-time copy: `tar czf - mclr-native/third_party/{sdl3,ffmpeg-rel}` from t
 ### v0.4.2 (2026-11-23): ideas from psprecomp v0.6.0 (14749c1), in our own code
 Read in work/ref/psprecomp (MIT); no code copied, so no NOTICE entry. Checks: tests/games/rbu/check.sh (Rock Band
 Unplugged as the toolkit's check game: its game/ and config/ from work/rbu-oot; gen/, build/, out/, runs/ ignored), run
-2026-11-23 through t7 on the main laptop's RDNA 3.5 laptop GPU (the AMD laptop away) [verified: work/t7/20261123-113633/run.log].
+2026-11-23 on the main laptop's RDNA 3.5 laptop GPU (the AMD laptop away) [verified: work/t7/20261123-113633/run.log].
 - io.c: sceIoOpen, OpenAsync, Getstat and Dopen refuse a NULL name with 0x80010016 (EINVAL) and "" with 0x80010002
   (ENOENT) before any host access (Getstat also a NULL output). An open never returns a directory as a file: a host
   directory (memory stick, or the disc folder) and an ISO directory record (disc0:/, disc0:/DIR) give ENOENT [guess for

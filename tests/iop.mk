@@ -10,7 +10,7 @@ CC = clang-20
 endif
 OUT     ?= work/iop/build
 CFLAGS  = -O2 -g -fno-strict-aliasing -fwrapv -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Iruntime -Itests -DSPU2_NO_SDL
-CORE    = runtime/iopcore.c runtime/iop_kernel.c runtime/iop_kernel_hw.c runtime/iop_kernel_libs.c runtime/iop_kernel_sif.c runtime/iop_kernel_cdvd.c runtime/spu2.c
+CORE    = runtime/iopcore.c runtime/iop_kernel.c runtime/iop_kernel_hw.c runtime/iop_kernel_libs.c runtime/iop_kernel_sif.c runtime/iop_kernel_cdvd.c runtime/spu2.c runtime/iofs.c
 HDRS    = runtime/iopcore.h runtime/spu2.h runtime/iop.h runtime/game.h tests/iop_stubs.h
 
 all: $(OUT)/iop_test $(OUT)/iop_cdvd_test $(OUT)/iop_harness

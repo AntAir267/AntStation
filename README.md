@@ -13,7 +13,9 @@ Games on it: fastfurious-native (F&F), txr0-native (TXR0).
 ```
 ps2box.mk         build rules a game's Makefile includes (sets BIN and ELF first)
 tools/
-  eec.py          EE (R5900) -> C translator: discovery, one C function per guest function
+  eec.py          EE (R5900) -> C translator: discovery, one C function per guest function; with
+                  --image several images as one program (ERX modules relocated, liberx stubs linked)
+  liberx.py       ERX placement/relocation and liberx export/import tables (eec.py, python2's erxinfo)
   insntest.py     instruction check against PCSX2 (test ELF of a game's own encodings)
   pcsx2run.sh     runs the flatpak PCSX2 headless with its own config; guards the user's PCSX2.ini
   ghcheck.py      Ghidra cross-check of discovery
@@ -36,6 +38,8 @@ runtime/
   iopcore.c/.h, iop_kernel*.c, spu2.c/.h  the IOP core: a game's own IRX modules on an R3000 interpreter, IOP kernel
                   and library HLE (cdvdman over cd.c: iop_kernel_cdvd.c), SPU2 (from ps2-native-recomp, MIT; NOTICE; record in runtime/IOP.md)
   cd.c            sector reads from the game's disc image
+  iofs.c/.h       the IOP's file devices and one fd table for the ioman HLE and the FILEIO server (cdrom0:
+                  built in; layers add theirs, e.g. python2's hdd0:/pfsN:)
   pads.c/.h       every controller (SDL): merged for one player, slots by identity for two, VPADS test pads
   pad.c/.h, mc.c  PADMAN, MCSERV (memory card as a host folder, ~/.local/share/<share_dir>/memcard/port0)
   game.h          what a game supplies (g_game) and hooks the toolkit calls
@@ -49,7 +53,7 @@ tests/pads_test.c  controller checks (make -f tests/pads.mk check): late plug-in
 tests/gs_test.c   software GS checks (105: swizzles, transfers, primitives, CLUT, display)
 tests/vu_vif_test.c VU/VIF regression checks (cases from ps2-native-recomp, MIT; see NOTICE)
 tests/iop_test.c, iop_cdvd_test.c, iop_harness.c, iop.mk  IOP core checks (cdvdman on a fake disc too) and the IRX harness (make -f tests/iop.mk check)
-tools/audit_public.py  fails on game programs, generated C, assets, private names, key material
+tools/export_public.sh the public copy, made and audited by AntTools (third_party/anttools, publish/)
 ```
 
 PS1 layer (ps1/README.md is its layout and game interface, ps1/DESIGN.md the plan and results): Stage 1 the
@@ -60,6 +64,15 @@ ps1/tools/              psxc.py (R3000 -> C, exact load delays), psxdisc.py (ISO
 ps1/runtime/            cpu.h, main/mem/hw/dma/gpu/cdrom/spu/bios/interp/gte.c, game.h, weak.c
 ps1/ps1.mk              build rules a PS1 game includes
 ps1/tests/              instruction, GTE, hardware and ps1-tests checks; sdk/ for building ps1-tests programs
+```
+
+Konami Python 2 layer (python2/DESIGN.md is the plan and the record of each stage), on the PS2 core: stages 1-4
+(2026-11-30) are the HDD as files (hddfs), the P2IO board model, the usbd HLE and multi-image/ERX translation.
+```
+python2/python2.mk      included after ps2box.mk by a Python 2 game
+python2/runtime/        hddfs, p2io/acio/dallas/sci_thrilldrive, p2cfg (python2.ini), usbd, erx
+python2/tools/          erxinfo.py (an ELF's or ERX's liberx tables)
+python2/tests/          python2.mk (unit tests on synthetic data), check.sh (farm entry), regen_compare.sh
 ```
 
 ## Pinning (2026-11-23)
@@ -77,7 +90,13 @@ say "Regenerate: yes/no".
                        folder, disc image, LOADFILE version, the game's own RPC servers and SIF
                        commands; plus its hooks (C called from PATCH_ENTRY)
 <game>/config/patches.py   PATCH_ENTRY / PATCH_AFTER / PATCH_JUMP (address -> C), HOOKS
-                       (prototypes), CODE_END (only for ELFs without section headers)
+                       (prototypes), CODE_END (only for ELFs without section headers),
+                       PATCH_EXCLUDE = [(start, end), ...]: code ranges discovery never walks and
+                       eec.py never translates (encrypted or self-modifying bodies). The only way in is
+                       a PATCH_ENTRY at the target address, which becomes that function's whole body
+                       (a hook); any call, jump, branch or fall-through into an excluded range without
+                       one fails the build with "ADDR calls/jumps to TARGET inside PATCH_EXCLUDE range
+                       ...". report.txt lists the ranges and hooks; entries.txt marks hooks "hook".
 <game>/config/extra_entries.txt   function starts found at run time
 ```
 `make` regenerates `gen/` when eec.py or config/ changes, then builds `build/<BIN>`.

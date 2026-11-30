@@ -2,10 +2,20 @@
 """ps2box: Emotion Engine (R5900) to C translator.
 
     eec.py GAME.ELF OUTDIR [CONFIG_DIR]
+    eec.py --image KIND:FILE[@ADDR][,opt=v...] [--image ...] OUTDIR [CONFIG_DIR]
+
+The second form translates several images as one program (python2/DESIGN.md "Overlays and ERX modules"):
+elf:FILE (an executable at its own addresses; ,code_end=ADDR), raw:FILE@ADDR (bytes at ADDR; ,code_end=ADDR
+where code stops, ,entry=ADDR), erx:FILE@ADDR (a relocatable module placed at ADDR; ,name=NAME). The first image
+is the main one. liberx import stubs are linked to the images' export tables (tools/liberx.py); calls between
+images become direct C calls; dispatch.c gets a table per image (ee.h guest_ranges); erx_table.c records each
+image's address, size and hash, and images/ holds each ERX image's final bytes (generated: never committed).
 
 CONFIG_DIR (the game's config/) may hold patches.py (PATCH_ENTRY / PATCH_AFTER / PATCH_JUMP:
 address -> C, HOOKS: C prototypes for them, CODE_END: where EE code stops when the ELF has no
-section headers) and extra_entries.txt (one hex address per line).
+section headers, PATCH_EXCLUDE: [(start, end), ...] code ranges never walked or translated, entered
+only through a PATCH_ENTRY hook at the target: any other call, jump or fall-through into them fails
+the build, naming the address) and extra_entries.txt (one hex address per line).
 
 Writes OUTDIR/f_NNN.c (one C function per guest function), funcs.h, dispatch.c (guest address to
 C function), image.h and report.txt. Forked from mclr-native/tools/mipsc.py (public domain): same
@@ -16,14 +26,16 @@ point, code addresses in data and in lui/addiu pairs, and starts after returns; 
 config/extra_entries.txt adds entries found at run time (one hex address per line).
 """
 import os, struct, sys, collections
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rabbitizer as R
+import liberx
 
 R.config.pseudos_enablePseudos = False
 FILE_FUNCS = 300
 
 # Where the port changes the game (address -> C), as in mclr-native: set per game from
 # CONFIG_DIR/patches.py; each hook is documented where the game defines it.
-PATCH_ENTRY, PATCH_AFTER, PATCH_JUMP, HOOKS = {}, {}, {}, []
+PATCH_ENTRY, PATCH_AFTER, PATCH_JUMP, HOOKS, PATCH_EXCLUDE = {}, {}, {}, [], []
 CONFIG = {'dir': None, 'code_end': None}
 
 
@@ -37,6 +49,7 @@ def load_config(d):
         PATCH_AFTER.update(ns.get('PATCH_AFTER', {}))
         PATCH_JUMP.update(ns.get('PATCH_JUMP', {}))
         HOOKS.extend(ns.get('HOOKS', []))
+        PATCH_EXCLUDE.extend(ns.get('PATCH_EXCLUDE', []))
         CONFIG['code_end'] = ns.get('CODE_END')
 
 
@@ -49,6 +62,8 @@ class Image:
     (TXR0: 0x25ca48, VU micro code and data follow)."""
 
     def __init__(self, path, code_end=None):
+        if path is None:
+            return                                    # Program fills it in
         d = open(path, 'rb').read()
         assert d[:4] == b'\x7fELF'
         self.entry = struct.unpack_from('<I', d, 0x18)[0]
@@ -69,6 +84,10 @@ class Image:
         if not code_end:
             raise SystemExit('no section headers: set CODE_END in the game\'s config/patches.py')
         self.text = (self.base, code_end)
+        self.segs = [(self.base, self.m)]
+        self.texts = [self.text]                      # code ranges discovery scans (PATCH_EXCLUDE cuts holes)
+        self.datas = [(self.text[1], self.base + self.filesz)]
+        self.excluded = []
 
     @staticmethod
     def text_sections_end(d):
@@ -88,10 +107,47 @@ class Image:
         return end
 
     def w(self, a):
-        return struct.unpack_from('<I', self.m, a - self.base)[0]
+        if len(self.segs) == 1:
+            return struct.unpack_from('<I', self.m, a - self.base)[0]
+        for b, m in self.segs:
+            if b <= a <= b + len(m) - 4:
+                return struct.unpack_from('<I', m, a - b)[0]
+        raise KeyError('no image holds %08x' % a)
 
     def in_text(self, a):
-        return self.text[0] <= a < self.text[1]
+        if len(self.texts) == 1:
+            return self.texts[0][0] <= a < self.texts[0][1]
+        return any(lo <= a < hi for lo, hi in self.texts)
+
+    def loaded(self, a):
+        return any(b <= a < b + len(m) for b, m in self.segs)
+
+    def text_range(self, a):
+        """The code range holding a (the only one in a plain build)."""
+        if len(self.texts) == 1:
+            return self.texts[0]
+        for r in self.texts:
+            if r[0] <= a < r[1]:
+                return r
+        return (a, a)
+
+    def is_excluded(self, a):
+        return any(lo <= a < hi for lo, hi in self.excluded)
+
+    def exclude(self, ranges):
+        """PATCH_EXCLUDE: cut (start, end) ranges out of the code discovery scans and translates."""
+        for lo, hi in ranges:
+            self.excluded.append((lo, hi))
+            out = []
+            for a, b in self.texts:
+                if hi <= a or lo >= b:
+                    out.append((a, b))
+                    continue
+                if a < lo:
+                    out.append((a, lo))
+                if hi < b:
+                    out.append((hi, b))
+            self.texts = out
 
 
 # -------------------------------------------------------------------------------- analysis
@@ -100,14 +156,14 @@ def jump_tables(im):
     """Metrowerks switch: sltiu at, rI, N; ...; lui rB, hi; addiu rB, rB, lo; sll; addu; lw rX, o(rY);
     jr rX [verified: pattern at 0x100b78 and others]. Returns {jr address: [targets]}."""
     tables, unresolved = {}, []
-    for a in range(im.text[0], im.text[1], 4):
+    for a in (a for lo, hi in im.texts for a in range(lo, hi, 4)):
         w = im.w(a)
         if not (w >> 26 == 0 and w & 63 == 8 and (w >> 21) & 31 != 31):
             continue
         rx = (w >> 21) & 31
         lw_off = n = base = None
         his, los = {}, {}
-        for b in range(a - 4, max(a - 4 * 24, im.text[0]) - 4, -4):
+        for b in range(a - 4, max(a - 4 * 24, im.text_range(a)[0]) - 4, -4):
             x = im.w(b)
             op = x >> 26
             rs, rt = (x >> 21) & 31, (x >> 16) & 31
@@ -125,7 +181,7 @@ def jump_tables(im):
         tab = base + lw_off
         t = []
         for k in range(n if n else 4096):
-            if not (im.base <= tab + 4 * k < im.end):
+            if not im.loaded(tab + 4 * k):
                 break
             v = im.w(tab + 4 * k)
             if not im.in_text(v) or v & 3:
@@ -144,13 +200,14 @@ def is_start(im, a):
     w = im.w(a)
     if w >> 16 == 0x27bd and w & 0x8000:
         return True
+    lo = im.text_range(a)[0]
     b = a - 4
-    while b >= im.text[0] and im.w(b) == 0:
+    while b >= lo and im.w(b) == 0:
         b -= 4
     # b is now the last non-nop word: the return itself (its delay slot was a nop) or its delay slot
     # [verified: 0x24b8d0, an empty function after `jr ra; nop; nop; nop`, was missed]
     for q in (b, b - 4):
-        if q >= im.text[0]:
+        if q >= lo:
             p = im.w(q)
             if p == 0x03e00008 or p >> 26 == 2:
                 return True
@@ -158,21 +215,21 @@ def is_start(im, a):
 
 
 def find_entries(im, tables):
-    hard = {im.entry}
-    for a in range(im.text[0], im.text[1], 4):
+    hard = {im.entry} | getattr(im, 'more_entries', set())
+    for a in (a for lo, hi in im.texts for a in range(lo, hi, 4)):
         w = im.w(a)
         if w >> 26 == 3:
             hard.add((a & 0xf0000000) | ((w & 0x3ffffff) << 2))
     table_targets = {t for _, ts in tables.values() for t in ts}
     soft = set()
     # code addresses stored in data (function pointer tables, callbacks)
-    for a in range(im.text[1], im.base + im.filesz, 4):
+    for a in (a for lo, hi in im.datas for a in range(lo, hi, 4)):
         v = im.w(a)
         if im.in_text(v) and not v & 3 and v not in table_targets and is_start(im, v):
             soft.add(v)
     # lui/addiu pairs that make a code address (callbacks passed in registers)
     hi, clear_at = {}, None
-    for a in range(im.text[0], im.text[1], 4):
+    for a in (a for lo, hi_ in im.texts for a in range(lo, hi_, 4)):
         w = im.w(a)
         op, rs, rt = w >> 26, (w >> 21) & 31, (w >> 16) & 31
         if op == 0xf:
@@ -189,14 +246,15 @@ def find_entries(im, tables):
             clear_at = a + 4
     soft |= vtable_entries(im, hard | soft, table_targets)
     # starts after returns (functions reached only through pointers we can't see)
-    for a in range(im.text[0], im.text[1] - 8, 4):
-        w = im.w(a)
-        if w == 0x03e00008 or w >> 26 == 2:
-            b = a + 8
-            while b < im.text[1] and im.w(b) == 0:
-                b += 4
-            if b < im.text[1] and im.w(b) >> 16 == 0x27bd and im.w(b) & 0x8000:
-                soft.add(b)
+    for lo, hi_ in im.texts:
+        for a in range(lo, hi_ - 8, 4):
+            w = im.w(a)
+            if w == 0x03e00008 or w >> 26 == 2:
+                b = a + 8
+                while b < hi_ and im.w(b) == 0:
+                    b += 4
+                if b < hi_ and im.w(b) >> 16 == 0x27bd and im.w(b) & 0x8000:
+                    soft.add(b)
     extra = set()
     p = os.path.join(CONFIG['dir'] or '', 'extra_entries.txt')
     if CONFIG['dir'] and os.path.exists(p):
@@ -218,8 +276,7 @@ def vtable_entries(im, known, table_targets):
     delta 0xfffc, missed and called at 0x41070c]; index -1 marks a non-virtual function in a
     pointer-to-member table [verified 2026-11-23, F&F: 0x293fe8 at 0x56aeec, word 0xffff0000, called
     at 0x290f44 while loading]) and >= 2 known functions 8 or 16 bytes away."""
-    lo, hi = im.text[1], im.base + im.filesz
-    words = {a: im.w(a) for a in range(lo + (-lo & 3), hi - 3, 4)}
+    words = {a: im.w(a) for lo, hi in im.datas for a in range(lo + (-lo & 3), hi - 3, 4)}
     found = set()
     while True:
         added = 0
@@ -268,7 +325,7 @@ def gap_entries(im, known, tables, table_targets):
         order = sorted(known | found)
         added = 0
         for i, s in enumerate(order):
-            lim = order[i + 1] if i + 1 < len(order) else im.text[1]
+            lim = min(order[i + 1], im.text_range(s)[1]) if i + 1 < len(order) else im.text_range(s)[1]
             p = natural_end(im, s, lim, tables)
             while p < lim and im.w(p) == 0:
                 p += 4
@@ -291,7 +348,10 @@ class Trans:
     def __init__(self, im, hard, soft, tables):
         self.im = im
         self.hard, self.soft, self.tables = hard, soft, tables
-        self.entries = sorted(hard | soft)
+        # PATCH_EXCLUDE: a PATCH_ENTRY inside an excluded range is a hook, the only way into that range
+        self.hooks = {a for a in PATCH_ENTRY if im.is_excluded(a)}
+        self.excl_errors = []
+        self.entries = sorted(hard | soft | self.hooks)
         self.entry_set = set(self.entries)
         self.unimpl = collections.Counter()
         self.dyn_jr = 0
@@ -309,12 +369,12 @@ class Trans:
         check before normalising]."""
         sites = set()
         im = self.im
-        for a in range(im.text[0], im.text[1], 4):
+        for a in (a for lo, hi in im.texts for a in range(lo, hi, 4)):
             w = im.w(a)
             if w >> 26 == 0x12 and (w >> 21) & 31 == 2 and (w >> 11) & 31 in (16, 17):
                 for k in range(1, 40):
                     p = a - 4 * k
-                    if p < im.text[0] or self.kind(im.w(p)) != 'none' or p in self.entry_set:
+                    if p < im.text_range(a)[0] or self.kind(im.w(p)) != 'none' or p in self.entry_set:
                         self.unimpl['MAC flags read past a branch or entry'] += 1
                         break
                     n = (self.name(p, im.w(p)) or '').split('.')[0]
@@ -416,7 +476,16 @@ class Trans:
         return None
 
     # ---- one function
+    def into_excluded(self, a, t, how):
+        """A transfer from a into an excluded range with no hook at t: a build error (never untranslated code)."""
+        r = next((x for x in self.im.excluded if x[0] <= t < x[1]), None)
+        self.excl_errors.append('%08x %s %08x inside PATCH_EXCLUDE range %08x-%08x, which has no PATCH_ENTRY hook there'
+                                % (a, how, t, r[0], r[1]))
+        return 'FELL_OFF(0x%08x);' % t
+
     def function(self, entry, end):
+        if entry in self.hooks:                 # excluded code: only the hook's C
+            return 'void f_%08x(CPU *c) {\n%s\n}' % (entry, PATCH_ENTRY[entry])
         seen, labels = self.walk(entry, end)
         addrs = sorted(seen)
         delay = set()
@@ -459,6 +528,8 @@ class Trans:
                     elif nxt in seen:
                         out.append('goto L%08x;' % nxt)
                         self.need.add(nxt)
+                    elif self.im.excluded and self.im.is_excluded(nxt):
+                        out.append(self.into_excluded(a, nxt, 'runs on into'))
                     else:
                         out.append('FELL_OFF(0x%08x);' % nxt)
         out.append('}')
@@ -481,6 +552,8 @@ class Trans:
             return 'goto L%08x;' % t
         if t in self.entry_set:
             return self.tail(t)
+        if self.im.excluded and self.im.is_excluded(t):
+            return self.into_excluded(a if a is not None else entry, t, 'jumps to')
         return '__attribute__((musttail)) return guest_fn(0x%08xu)(c);' % t
 
     def emit(self, a, w, entry, end):
@@ -515,7 +588,12 @@ class Trans:
             return tag + '{ ' + s + ' }', a + 8
         if op == 3:                      # jal
             s = 'c->r[31].d[0] = 0x%08xull; %s ' % (a + 8, ds)
-            s += ('f_%08x(c);' % t) if self.im.in_text(t) else 'UNIMPL(0x%08x, 0x%08x);' % (a, w)
+            if self.im.in_text(t) or t in self.hooks:
+                s += 'f_%08x(c);' % t
+            elif self.im.excluded and self.im.is_excluded(t):
+                s += self.into_excluded(a, t, 'calls')
+            else:
+                s += 'UNIMPL(0x%08x, 0x%08x);' % (a, w)
             return tag + s, a + 8
         if op == 2 or k == 'j':
             return tag + ds + ' ' + self.goto(t, entry, end, a), None
@@ -804,23 +882,103 @@ class changed_only:
             f.write(data)
 
 
-GEN_MARK = '/* Generated from the user\'s game files by tools/eec.py; never commit (tools/audit_public.py checks). */\n'
+GEN_MARK = '/* Generated from the user\'s game files by tools/eec.py; never commit (the publishing audit checks). */\n'
+
+
+class Program(Image):
+    """Several images translated as one program (eec.py --image ...): the first is the main image (its code
+    range is guest_table's, image.h describes it); each other image gets its own dispatch table in the range
+    list (ee.h guest_ranges). ERX images are relocated to their address and every liberx import stub in any
+    image is linked to the export tables the images provide (tools/liberx.py), before discovery."""
+
+    def __init__(self, specs, config_code_end=None):
+        Image.__init__(self, None)
+        self.images = []                     # dicts: kind, path, name, base, data (bytearray), texts, entry
+        self.more_entries = set()
+        for k, spec in enumerate(specs):
+            kind, _, rest = spec.partition(':')
+            parts = rest.split(',')
+            path, _, at = parts[0].partition('@')
+            opts = dict(p.split('=', 1) for p in parts[1:] if '=' in p)
+            d = open(path, 'rb').read()
+            name = opts.get('name', os.path.splitext(os.path.basename(path))[0])
+            if kind == 'elf':
+                code_end = int(opts['code_end'], 0) if 'code_end' in opts else (config_code_end if k == 0 else None)
+                im = Image(path, code_end)
+                img = dict(kind='elf', path=path, name=name, base=im.base, data=im.m, texts=[im.text],
+                           filesz=im.filesz, entry=im.entry)
+            elif kind == 'raw':
+                base = int(at, 0)
+                end = int(opts['code_end'], 0) if 'code_end' in opts else base + len(d)
+                img = dict(kind='raw', path=path, name=name, base=base, data=bytearray(d), texts=[(base, end)],
+                           filesz=len(d), entry=int(opts['entry'], 0) if 'entry' in opts else None)
+            elif kind == 'erx':
+                base = int(at, 0)
+                m, entry, code = liberx.place_erx(d, base)
+                img = dict(kind='erx', path=path, name=name, base=base, data=bytearray(m), texts=code or [(base, base)],
+                           filesz=len(m), entry=entry)
+            else:
+                raise SystemExit('--image %s: the kind is elf, raw or erx' % spec)
+            self.images.append(img)
+        self.mem = liberx.Mem()
+        for img in self.images:
+            self.mem.add(img['base'], img['data'])
+        self.linked, self.unlinked = liberx.link(self.mem)
+        main = self.images[0]
+        self.base, self.m, self.filesz = main['base'], main['data'], main['filesz']
+        self.end = main['base'] + len(main['data'])
+        self.entry = main['entry'] if main['entry'] is not None else main['texts'][0][0]
+        self.text = (main['texts'][0][0], main['texts'][-1][1])
+        self.segs = [(img['base'], img['data']) for img in self.images]
+        self.texts = sorted(r for img in self.images for r in img['texts'] if r[1] > r[0])
+        self.datas = []
+        for img in self.images:
+            lo, hi = img['base'], img['base'] + img['filesz']
+            for a, b in sorted(img['texts']):
+                if a > lo:
+                    self.datas.append((lo, a))
+                lo = max(lo, b)
+            if hi > lo:
+                self.datas.append((lo, hi))
+            if img['entry'] is not None:
+                self.more_entries.add(img['entry'])
+        for lib in liberx.exports(self.mem).values():
+            self.more_entries |= {e for e in lib['entries'] if self.in_text(e)}
+        self.excluded = []
+
+    def image_of(self, a):
+        for img in self.images:
+            if img['base'] <= a < img['base'] + len(img['data']):
+                return img
+        return None
 
 
 def main():
-    path, out = sys.argv[1], sys.argv[2]
-    if len(sys.argv) > 3:
-        load_config(sys.argv[3])
+    args = sys.argv[1:]
+    specs = []
+    while args and args[0] == '--image':
+        specs.append(args[1])
+        args = args[2:]
+    path, out = (None, args[0]) if specs else (args[0], args[1])
+    cfg = args[1] if specs and len(args) > 1 else (args[2] if not specs and len(args) > 2 else None)
+    if cfg:
+        load_config(cfg)
     os.makedirs(out, exist_ok=True)
-    im = Image(path, CONFIG['code_end'])
+    im = Program(specs, CONFIG['code_end']) if specs else Image(path, CONFIG['code_end'])
+    if PATCH_EXCLUDE:
+        im.exclude(PATCH_EXCLUDE)
     tables, unresolved = jump_tables(im)
     hard, soft = find_entries(im, tables)
     tr = Trans(im, hard, soft, tables)
     ents = tr.entries
     bodies = []
     for i, e in enumerate(ents):
-        end = ents[i + 1] if i + 1 < len(ents) else im.text[1]
+        end = min(ents[i + 1], im.text_range(e)[1]) if i + 1 < len(ents) else im.text_range(e)[1]
+        if e in tr.hooks:
+            end = e
         bodies.append(tr.function(e, end))
+    if tr.excl_errors:
+        raise SystemExit('eec.py: code reaches excluded ranges with no hook:\n  ' + '\n  '.join(sorted(set(tr.excl_errors))))
     with changed_only(os.path.join(out, 'funcs.h')) as f:
         f.write(GEN_MARK + '#include "ee.h"\n' + ''.join(h + '\n' for h in HOOKS) + ''.join('void f_%08x(CPU *c);\n' % e for e in ents))
     n = 0
@@ -833,11 +991,40 @@ def main():
         f.write('const u32 guest_text_start = 0x%08x, guest_text_end = 0x%08x;\n' % im.text)
         f.write('const guest_fn_t guest_table[0x%x] = {\n' % ((im.text[1] - im.text[0]) // 4))
         for e in ents:
-            f.write('[0x%x] = f_%08x,\n' % ((e - im.text[0]) // 4, e))
+            if im.text[0] <= e < im.text[1]:
+                f.write('[0x%x] = f_%08x,\n' % ((e - im.text[0]) // 4, e))
         f.write('};\n')
+        if specs:                                    # the other images: one table each, found by guest_fn_slow
+            ranges = []
+            for k, img in enumerate(im.images[1:], 1):
+                lo = min(r[0] for r in img['texts']); hi = max(r[1] for r in img['texts'])
+                if hi <= lo:
+                    continue
+                f.write('static const guest_fn_t table_%d[0x%x] = {\n' % (k, (hi - lo) // 4))
+                for e in ents:
+                    if lo <= e < hi:
+                        f.write('[0x%x] = f_%08x,\n' % ((e - lo) // 4, e))
+                f.write('};\n')
+                ranges.append('{ 0x%08x, 0x%08x, table_%d }' % (lo, hi, k))
+            f.write('const GuestRange guest_ranges[] = { %s };\nconst u32 guest_n_ranges = %d;\n'
+                    % (', '.join(ranges) or '{ 0, 0, 0 }', len(ranges)))
     with changed_only(os.path.join(out, 'image.h')) as f:
         f.write(GEN_MARK + '#define GUEST_BASE 0x%08xu\n#define GUEST_END 0x%08xu\n#define GUEST_FILE_END 0x%08xu\n#define GUEST_ENTRY 0x%08xu\n'
                 % (im.base, im.end, im.base + im.filesz, im.entry))
+    if specs:
+        # every image's address, size and final bytes' hash (python2/runtime/erx.c places ERX images and checks
+        # them against this); the final bytes of each ERX image in images/ (game material: gen/ only)
+        os.makedirs(os.path.join(out, 'images'), exist_ok=True)
+        with changed_only(os.path.join(out, 'erx_table.c')) as f:
+            f.write(GEN_MARK + '#include "ee.h"\n#include "erx.h"\nconst ErxImage erx_images[] = {\n')
+            for img in im.images:
+                f.write('    { "%s", %d, 0x%08x, 0x%x, 0x%016xull },\n' % (img['name'], img['kind'] == 'erx', img['base'],
+                                                                         len(img['data']), liberx.fnv64(img['data'])))
+            f.write('};\nconst u32 erx_n_images = %d;\n' % len(im.images))
+        for img in im.images:
+            if img['kind'] == 'erx':
+                with open(os.path.join(out, 'images', img['name'] + '.bin'), 'wb') as g:
+                    g.write(img['data'])
     with open(os.path.join(out, 'report.txt'), 'w') as f:
         f.write('entries: %d (hard %d, soft %d)\n' % (len(ents), len(hard), len(soft)))
         f.write('jump tables: %d, unresolved jr sites: %d, dynamic jr emitted: %d\n' % (len(tables), len(unresolved), tr.dyn_jr))
@@ -846,12 +1033,21 @@ def main():
         for u in unresolved:
             f.write('  unresolved jr %08x\n' % u)
         f.write('code %#x-%#x  image end %#x  entry %#x\n' % (im.text[0], im.text[1], im.end, im.entry))
+        if specs:
+            for img in im.images:
+                f.write('image %s %s at %#x, %#x bytes, code %s\n' % (img['kind'], img['name'], img['base'], len(img['data']),
+                                                                    ' '.join('%#x-%#x' % r for r in img['texts'])))
+            f.write('liberx stubs linked: %d, left: %d\n' % (im.linked, len(im.unlinked)))
+            for a, lib, idx, why in im.unlinked:
+                f.write('  stub %08x %s #%d: %s\n' % (a, lib, idx, why))
+        if PATCH_EXCLUDE:
+            f.write('excluded: %s; hooks: %s\n' % (' '.join('%#x-%#x' % r for r in im.excluded), ' '.join('%#x' % h for h in sorted(tr.hooks))))
         for k, v in tr.unimpl.most_common():
             f.write('UNIMPL %s: %d\n' % (k, v))
         f.write('mnemonics: %s\n' % ' '.join(sorted(tr.ops)))
     with open(os.path.join(out, 'entries.txt'), 'w') as f:
         for e in ents:
-            f.write('%08x %s\n' % (e, 'hard' if e in hard else 'soft'))
+            f.write('%08x %s\n' % (e, 'hard' if e in hard else 'hook' if e in tr.hooks else 'soft'))
     print(open(os.path.join(out, 'report.txt')).read())
 
 

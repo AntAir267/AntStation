@@ -10,11 +10,12 @@
 
    Changes from the original: C, fixed tables; object ids are the lowest free id (the original counts up);
    thvpool, modload, secrman and sysclib's strtok/vsprintf/look_ctype_table are not ported yet (an import of
-   them is listed as missing); ioman is ours (open/close/read/lseek on cdrom0: files of the disc image through
-   cd.c; the original's io.cpp has hosts, devices and memory files we don't need yet). */
+   them is listed as missing); ioman is ours, over runtime/iofs.c (cdrom0: files of the disc image through cd.c,
+   and devices layers register; the original's io.cpp has hosts and memory files we don't need yet). */
 #include <ctype.h>
 #include <strings.h>
 #include "iopcore.h"
+#include "iofs.h"
 
 #define ERR_UNKNOWN_THREAD ((u32)-407)
 #define ERR_UNKNOWN_SEMA ((u32)-408)
@@ -695,59 +696,134 @@ static void AllocHeapMemory(IopCpu *c) { c->r[2] = iop_mem_alloc(A(1), 0, 0); }
 static void FreeHeapMemory(IopCpu *c) { iop_mem_free(A(1)); c->r[2] = 0; }
 
 /* ------------------------------------------------------------------------------- ioman */
-/* Files of the disc image (cdrom0:\PATH;1), read through cd.c. fds from 3 on; -2 not found, -9 bad fd. */
-typedef struct File { int used; u32 lsn, size; u64 pos; } File;
-static File files[32];
+/* Through runtime/iofs.c, the fd table the C FILEIO server shares: cdrom0: (the disc image, as before) and any
+   device a layer registers (python2's hdd0: and pfsN:). Exports as ps2sdk's ioman 1.4 table (iomanX's legacy
+   ioman hook): the old io_stat_t / io_dirent_t layouts for getstat and dread. Each call is logged under
+   PS2_IOP_TRACE; a failed open always. */
+static void from_iop(u32 a, void *dst, u32 n) { u8 *d = dst; for (u32 i = 0; i < n; i++) d[i] = iop_read8(a + i); }
+static void to_iop(u32 a, const void *src, u32 n) {
+    const u32 p = iop_phys(a);
+    if (p < IOP_RAM_SIZE && p + n <= IOP_RAM_SIZE) { memcpy(g_iop_ram + p, src, n); return; }
+    const u8 *s = src;
+    for (u32 i = 0; i < n; i++) iop_write8(a + i, s[i]);
+}
+static void io_path(u32 a, char *out) { iop_ram_string(a, out, 256); }
+static void io_log(int r, const char *what, const char *path) {
+    if (g_iop_trace || (r < 0 && r != IOFS_ENOENT)) LOG("[iop] ioman %s %s -> %d", what, path, r);
+}
 static void open_(IopCpu *c) {
     char path[256];
-    iop_ram_string(A(0), path, sizeof path);
-    u32 lsn, size;
-    const char *p = path;
-    if (!strncasecmp(p, "cdrom0:", 7) || !strncasecmp(p, "cdrom:", 6)) p = strchr(p, ':') + 1;
-    else if (strchr(p, ':')) { LOG("[iop] ioman open %s: device not supported", path); c->r[2] = (u32)-19; return; }
-    if (cd_find(p, &lsn, &size) != 0) { LOG("[iop] ioman open %s: not found", path); c->r[2] = (u32)-2; return; }
-    for (int fd = 3; fd < 32; fd++) if (!files[fd].used) {
-        files[fd] = (File){ 1, lsn, size, 0 };
-        if (g_iop_trace) LOG("[iop] ioman open %s -> fd %d (lsn %u, %u bytes)", path, fd, lsn, size);
-        c->r[2] = (u32)fd;
-        return;
-    }
-    c->r[2] = (u32)-24;
+    io_path(A(0), path);
+    const int r = iofs_open(path, (int)A(1), 0);
+    if (r == IOFS_ENODEV) LOG("[iop] ioman open %s: device not supported", path);
+    else if (r == IOFS_ENOENT) LOG("[iop] ioman open %s: not found", path);
+    else io_log(r, "open", path);
+    c->r[2] = (u32)r;
 }
-static File *fd_file(u32 fd) { return fd < 32 && files[fd].used ? &files[fd] : NULL; }
-static void close_(IopCpu *c) { File *f = fd_file(A(0)); if (!f) { c->r[2] = (u32)-9; return; } f->used = 0; c->r[2] = 0; }
+static void close_(IopCpu *c) { c->r[2] = (u32)iofs_close((int)A(0)); }
 static void read_(IopCpu *c) {
-    File *f = fd_file(A(0));
-    if (!f) { c->r[2] = (u32)-9; return; }
     u32 n = A(2);
-    if (f->pos >= f->size) n = 0;
-    else if (f->pos + n > f->size) n = (u32)(f->size - f->pos);
     if (n > IOP_RAM_SIZE) n = IOP_RAM_SIZE;
-    u8 sector[2048];
-    u32 done = 0;
-    while (done < n) {
-        const u64 at = f->pos + done;
-        const u32 off = (u32)(at % 2048), take = (n - done < 2048 - off) ? n - done : 2048 - off;
-        if (cd_read(f->lsn + (u32)(at / 2048), 1, sector) != 0) break;
-        for (u32 i = 0; i < take; i++) iop_write8(A(1) + done + i, sector[off + i]);
-        done += take;
-    }
-    f->pos += done;
-    c->r[2] = done;
+    static u8 buf[IOP_RAM_SIZE];
+    const int r = iofs_read((int)A(0), buf, n);
+    if (r > 0) to_iop(A(1), buf, (u32)r);
+    c->r[2] = (u32)r;
 }
 static void write_(IopCpu *c) {
     if (A(0) == 1 || A(0) == 2) { char s[1024]; u32 n = A(2) < sizeof s - 1 ? A(2) : (u32)sizeof s - 1; for (u32 i = 0; i < n; i++) s[i] = (char)iop_read8(A(1) + i); s[n] = 0; iop_tty(s); c->r[2] = A(2); return; }
-    c->r[2] = (u32)-9;
+    u32 n = A(2);
+    if (n > IOP_RAM_SIZE) n = IOP_RAM_SIZE;
+    static u8 buf[IOP_RAM_SIZE];
+    from_iop(A(1), buf, n);
+    c->r[2] = (u32)iofs_write((int)A(0), buf, n);
 }
-static void lseek_(IopCpu *c) {
-    File *f = fd_file(A(0));
-    if (!f) { c->r[2] = (u32)-9; return; }
-    const s64 off = (s32)A(1);
-    s64 base = A(2) == 0 ? 0 : A(2) == 1 ? (s64)f->pos : (s64)f->size;
-    s64 np = base + off;
-    if (np < 0) { c->r[2] = (u32)-22; return; }
-    f->pos = (u64)np;
-    c->r[2] = (u32)np;
+static void lseek_(IopCpu *c) { c->r[2] = (u32)iofs_lseek((int)A(0), (s32)A(1), (int)A(2)); }
+static void lseek64_(IopCpu *c) {          /* (fd, s64 offset in a2:a3, whence on the stack) [guess: o32 pairs] */
+    const s64 r = iofs_lseek((int)A(0), (s64)((u64)A(2) | (u64)A(3) << 32), (int)A(4));
+    c->r[2] = (u32)r; c->r[3] = (u32)((u64)r >> 32);
+}
+static void ioctl_(IopCpu *c) {
+    u8 data[1024];
+    if (A(2)) from_iop(A(2), data, sizeof data); else memset(data, 0, sizeof data);
+    const int r = iofs_ioctl((int)A(0), A(1), data);
+    if (A(2)) to_iop(A(2), data, sizeof data);
+    if (g_iop_trace || r < 0) LOG("[iop] ioman ioctl fd %d req %#x -> %d", (int)A(0), A(1), r);
+    c->r[2] = (u32)r;
+}
+static void remove_(IopCpu *c) { char p[256]; io_path(A(0), p); int r = iofs_remove(p); io_log(r, "remove", p); c->r[2] = (u32)r; }
+static void mkdir_(IopCpu *c) { char p[256]; io_path(A(0), p); int r = iofs_mkdir(p, 0777); io_log(r, "mkdir", p); c->r[2] = (u32)r; }
+static void rmdir_(IopCpu *c) { char p[256]; io_path(A(0), p); int r = iofs_rmdir(p); io_log(r, "rmdir", p); c->r[2] = (u32)r; }
+static void dopen_(IopCpu *c) { char p[256]; io_path(A(0), p); int r = iofs_dopen(p); io_log(r, "dopen", p); c->r[2] = (u32)r; }
+/* (fd, io_dirent_t *): {io_stat_t, name[256], unknown}; > 0 (the name's length) an entry, 0 the end [guess] */
+static void dread_(IopCpu *c) {
+    IofsDirent d;
+    const int r = iofs_dread((int)A(0), &d);
+    if (r > 0) {
+        u8 out[300] = { 0 };
+        iofs_stat_legacy(&d.st, out);
+        memcpy(out + 40, d.name, 255);
+        to_iop(A(1), out, sizeof out);
+        c->r[2] = (u32)strlen(d.name);
+        return;
+    }
+    c->r[2] = (u32)r;
+}
+static void getstat_(IopCpu *c) {
+    char p[256]; io_path(A(0), p);
+    IofsStat st;
+    const int r = iofs_getstat(p, &st);
+    if (r >= 0) { u8 out[40]; iofs_stat_legacy(&st, out); to_iop(A(1), out, 40); }
+    io_log(r, "getstat", p);
+    c->r[2] = (u32)r;
+}
+static void chstat_(IopCpu *c) {
+    char p[256]; io_path(A(0), p);
+    u8 in[40]; from_iop(A(1), in, 40);
+    IofsStat st = { 0 };
+    memcpy(&st.mode, in, 4); memcpy(&st.attr, in + 4, 4);
+    memcpy(st.ctime, in + 12, 8); memcpy(st.atime, in + 20, 8); memcpy(st.mtime, in + 28, 8);
+    const int r = iofs_chstat(p, &st, A(2));
+    io_log(r, "chstat", p);
+    c->r[2] = (u32)r;
+}
+static void format_(IopCpu *c) {
+    char p[256], b[256] = ""; io_path(A(0), p); if (A(1)) io_path(A(1), b);
+    u8 arg[256] = { 0 }; const u32 n = A(3) < sizeof arg ? A(3) : (u32)sizeof arg; if (A(2)) from_iop(A(2), arg, n);
+    const int r = iofs_format(p, b, arg, n);
+    LOG("[iop] ioman format %s %s -> %d", p, b, r);
+    c->r[2] = (u32)r;
+}
+static void rename_(IopCpu *c) { char a[256], b[256]; io_path(A(0), a); io_path(A(1), b); int r = iofs_rename(a, b); io_log(r, "rename", a); c->r[2] = (u32)r; }
+static void chdir_(IopCpu *c) { char p[256]; io_path(A(0), p); LOG("[iop] ioman chdir %s: ignored [guess: nothing relies on it]", p); c->r[2] = 0; }
+static void sync_(IopCpu *c) { if (g_iop_trace) { char p[256]; io_path(A(0), p); LOG("[iop] ioman sync %s", p); } c->r[2] = 0; }
+/* (fs "pfs0:", block device "hdd0:PART", flag, arg, arglen) */
+static void mount_(IopCpu *c) {
+    char fs[256], dev[256]; io_path(A(0), fs); io_path(A(1), dev);
+    const int r = iofs_mount(fs, dev, (int)A(2));
+    LOG("[iop] ioman mount %s on %s -> %d", dev, fs, r);
+    c->r[2] = (u32)r;
+}
+static void umount_(IopCpu *c) { char p[256]; io_path(A(0), p); int r = iofs_umount(p); LOG("[iop] ioman umount %s -> %d", p, r); c->r[2] = (u32)r; }
+#define IO_BUF_MAX 0x10000u
+/* devctl(name, cmd, arg, arglen, buf, buflen) and ioctl2(fd, cmd, arg, arglen, buf, buflen) */
+static void devctl_(IopCpu *c) {
+    char p[256]; io_path(A(0), p);
+    static u8 arg[IO_BUF_MAX], buf[IO_BUF_MAX];
+    const u32 al = A(3) < IO_BUF_MAX ? A(3) : IO_BUF_MAX, bl = A(5) < IO_BUF_MAX ? A(5) : IO_BUF_MAX;
+    if (A(2) && al) from_iop(A(2), arg, al);
+    memset(buf, 0, bl);
+    const int r = iofs_devctl(p, (int)A(1), arg, al, buf, bl);
+    if (A(4) && bl) to_iop(A(4), buf, bl);
+    c->r[2] = (u32)r;
+}
+static void ioctl2_(IopCpu *c) {
+    static u8 arg[IO_BUF_MAX], buf[IO_BUF_MAX];
+    const u32 al = A(3) < IO_BUF_MAX ? A(3) : IO_BUF_MAX, bl = A(5) < IO_BUF_MAX ? A(5) : IO_BUF_MAX;
+    if (A(2) && al) from_iop(A(2), arg, al);
+    memset(buf, 0, bl);
+    const int r = iofs_ioctl2((int)A(0), (int)A(1), arg, al, buf, bl);
+    if (A(4) && bl) to_iop(A(4), buf, bl);
+    c->r[2] = (u32)r;
 }
 
 /* ------------------------------------------------------------------------------- install */
@@ -755,7 +831,7 @@ void iop_install_libraries(void) {
     memset(objs, 0, sizeof objs);
     memset(alarms, 0, sizeof alarms);
     memset(timers, 0, sizeof timers);
-    memset(files, 0, sizeof files);
+    iofs_close_all();
     n_vb_handlers = 0; vb_start.n = vb_end.n = 0;
     timers16 = timers32 = 0;
     rotate_order = 1ull << 40;
@@ -863,5 +939,14 @@ void iop_install_libraries(void) {
     iop_register_hle_library("ioman", 0x0104);
     iop_register_hle("ioman", 4, "open", open_); iop_register_hle("ioman", 5, "close", close_);
     iop_register_hle("ioman", 6, "read", read_); iop_register_hle("ioman", 7, "write", write_);
-    iop_register_hle("ioman", 8, "lseek", lseek_);
+    iop_register_hle("ioman", 8, "lseek", lseek_); iop_register_hle("ioman", 9, "ioctl", ioctl_);
+    iop_register_hle("ioman", 10, "remove", remove_); iop_register_hle("ioman", 11, "mkdir", mkdir_);
+    iop_register_hle("ioman", 12, "rmdir", rmdir_); iop_register_hle("ioman", 13, "dopen", dopen_);
+    iop_register_hle("ioman", 14, "dclose", close_); iop_register_hle("ioman", 15, "dread", dread_);
+    iop_register_hle("ioman", 16, "getstat", getstat_); iop_register_hle("ioman", 17, "chstat", chstat_);
+    iop_register_hle("ioman", 18, "format", format_);
+    iop_register_hle("ioman", 25, "rename", rename_); iop_register_hle("ioman", 26, "chdir", chdir_);
+    iop_register_hle("ioman", 27, "sync", sync_); iop_register_hle("ioman", 28, "mount", mount_);
+    iop_register_hle("ioman", 29, "umount", umount_); iop_register_hle("ioman", 30, "lseek64", lseek64_);
+    iop_register_hle("ioman", 31, "devctl", devctl_); iop_register_hle("ioman", 34, "ioctl2", ioctl2_);
 }

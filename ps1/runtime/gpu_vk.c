@@ -218,9 +218,16 @@ static void cache_save(void) {
     if (!pcache || vkGetPipelineCacheData(V->dev, pcache, &n, NULL) != VK_SUCCESS || !n) return;
     void *d = malloc(n);
     if (vkGetPipelineCacheData(V->dev, pcache, &n, d) == VK_SUCCESS) {
+        /* written beside it and renamed over, so a crash mid-write never leaves a broken cache (as psp/runtime/vk.c) */
         mkdirs(cache_path);
-        FILE *f = fopen(cache_path, "wb");
-        if (f) { fwrite(d, 1, n, f); fclose(f); }
+        char tmp[sizeof cache_path + 8];
+        snprintf(tmp, sizeof tmp, "%s.new", cache_path);
+        FILE *f = fopen(tmp, "wb");
+        if (f) {
+            int ok = fwrite(d, 1, n, f) == n;
+            ok = (fclose(f) == 0) && ok;
+            if (!ok || rename(tmp, cache_path)) remove(tmp);
+        }
     }
     free(d);
 }

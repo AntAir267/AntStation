@@ -384,6 +384,13 @@ static void vblank_job(const IopJob *j) {
     iop_schedule(g_now + (start ? frame * 22 / 262 : frame - frame * 22 / 262), (IopJob){ IOP_JOB_VBLANK, start ? 1u : 0u, 0, 0, 0 });
 }
 
+static void (*installers[8])(void);
+static int n_installers;
+void iop_add_installer(void (*install)(void)) {
+    for (int i = 0; i < n_installers; i++) if (installers[i] == install) return;
+    if (n_installers < 8) installers[n_installers++] = install;
+}
+
 void iop_core_reset(void) {
     memset(threads, 0, sizeof threads);
     memset(interrupts, 0, sizeof interrupts);
@@ -401,6 +408,7 @@ void iop_core_reset(void) {
     iop_install_libraries();
     iop_install_sif();
     iop_install_cdvd();
+    for (int i = 0; i < n_installers; i++) installers[i]();
     iop_schedule(IOP_CLOCK * 1001 / 60000, (IopJob){ IOP_JOB_VBLANK, 0, 0, 0, 0 });
 }
 

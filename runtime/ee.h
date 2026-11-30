@@ -67,6 +67,17 @@ static inline guest_fn_t guest_fn(u32 a) {
     if (i < ((guest_text_end - guest_text_start) >> 2) && guest_table[i]) return guest_table[i];
     return guest_fn_slow(a);
 }
+/* Programs of several images (tools/eec.py --image): the main image's table above, every other image's in
+   this list, which guest_fn_slow searches (weak: a one-image build defines none). */
+typedef struct GuestRange { u32 start, end; const guest_fn_t *table; } GuestRange;
+extern const GuestRange guest_ranges[] __attribute__((weak));
+extern const u32 guest_n_ranges __attribute__((weak));
+static inline guest_fn_t guest_fn_ranges(u32 a) {
+    if (!&guest_n_ranges) return 0;
+    for (u32 k = 0; k < guest_n_ranges; k++)
+        if (a >= guest_ranges[k].start && a < guest_ranges[k].end && !(a & 3)) return guest_ranges[k].table[(a - guest_ranges[k].start) >> 2];
+    return 0;
+}
 
 /* ------------------------------------------------------------------------------- memory */
 u32 hw_read32(u32 a); u64 hw_read64(u32 a); void hw_read128(u32 a, Q *q);

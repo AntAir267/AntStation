@@ -571,7 +571,11 @@ void guest_di(CPU *c) { (void)c; g_intr_enabled = 0; }
 void guest_break(CPU *c, u32 pc, u32 code) { (void)c; fatal("break %u at %08x", code, pc); }
 _Noreturn void guest_unimpl(u32 pc, u32 w) { fatal("unimplemented instruction %08x at %08x", w, pc); }
 _Noreturn void guest_felloff(u32 pc) { fatal("fell off translated code at %08x", pc); }
-guest_fn_t guest_fn_slow(u32 a) { fatal("no translated function at %08x (ra %08x)", a, cur ? (u32)cur->c.r[31].d[0] : 0); }
+guest_fn_t guest_fn_slow(u32 a) {
+    const guest_fn_t f = guest_fn_ranges(a);      /* another image of a several-image program */
+    if (f) return f;
+    fatal("no translated function at %08x (ra %08x)", a, cur ? (u32)cur->c.r[31].d[0] : 0);
+}
 
 u32 cop0_read(CPU *c, int n) {
     if (n == 9) return (u32)(k_now_us() * 294912 / 1000);    /* Count at 294.912 MHz */

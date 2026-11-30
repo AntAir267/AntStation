@@ -6,6 +6,8 @@
 #include "kernel.h"
 #include "iop.h"
 #include "game.h"
+#include "iofs.h"
+#include "mem.h"
 
 static u32 rd32(const u8 *p) { u32 v; memcpy(&v, p, 4); return v; }
 static void wr32(u8 *p, u32 v) { memcpy(p, &v, 4); }
@@ -51,10 +53,90 @@ void rpc_iopheap(u32 fno, const u8 *in, u32 insize, u8 *out, u32 *outsize, u32 e
 }
 
 /* ------------------------------------------------------------------------------ FILEIO */
+/* The EE's fileio library over runtime/iofs.c (the fd table the IOP's ioman HLE shares). Function numbers and
+   argument blocks as ps2sdk's fileio-common.h [guess: Sony's FILEIO uses the same; each is marked [verified]
+   here once a game's logged call confirms it]. The result is the first word of the receive buffer. Anything
+   else answers -1 as the stub did (TXR0 calls fn 255, a version query [verified: its log]).
+     0 open {mode, name[256]}          1 close {fd}            2 read {fd, ee ptr, size, ee read_data}
+     3 write {fd, ee ptr, size, mis, aligned[16]}             4 lseek {fd, offset, whence}
+     5 ioctl {fd, request, data[1024]} 6 remove {name}         7 mkdir {name}      8 rmdir {name}
+     9 dopen {name}                    10 dclose {fd}          11 dread {fd, ee io_dirent_t *}
+     12 getstat {ee io_stat_t *, name} 13 chstat {mask, io_stat_t, name}           14 format {name}
+   read writes the data straight into EE memory and zeros the read_data block's two head/tail sizes, so the
+   EE's completion copies nothing (the head/tail bytes exist only for DMA alignment); write reads the EE's
+   bytes the same way. */
+static void name_at(const u8 *in, u32 off, char out[256]) { memcpy(out, in + off, 255); out[255] = 0; }
 void rpc_fileio(u32 fno, const u8 *in, u32 insize, u8 *out, u32 *outsize, u32 ee_recv) {
     (void)outsize; (void)ee_recv;
-    LOG("FILEIO fn %u (%u bytes) [%08x %08x %08x] %.64s", fno, insize, rd32(in), rd32(in + 4), rd32(in + 8), (const char *)in + 4);
-    wr32(out, (u32)-1);
+    char path[256];
+    int r;
+    switch (fno) {
+    case 0: name_at(in, 4, path); r = iofs_open(path, (int)rd32(in), 0644); LOG("FILEIO open %s mode %#x -> %d", path, rd32(in), r); break;
+    case 1: r = iofs_close((int)rd32(in)); TRACE("FILEIO close %d -> %d", (int)rd32(in), r); break;
+    case 2: {
+        const u32 fd = rd32(in), ptr = rd32(in + 4), size = rd32(in + 8), rdata = rd32(in + 12);
+        static u8 buf[32u << 20];
+        r = iofs_read((int)fd, buf, size < sizeof buf ? size : (u32)sizeof buf);
+        if (r > 0) sif_ee_write(ptr, buf, (u32)r);
+        if (rdata) { const u32 z[2] = { 0, 0 }; sif_ee_write(rdata, z, 8); }
+        TRACE("FILEIO read fd %u %u bytes -> %08x: %d", fd, size, ptr, r);
+        break;
+    }
+    case 3: {
+        const u32 fd = rd32(in), ptr = rd32(in + 4), size = rd32(in + 8);
+        const u8 *src = size ? guest_ptr(ptr) : NULL, *last = size ? guest_ptr(ptr + size - 1) : NULL;
+        r = !size ? 0 : (src && last) ? iofs_write((int)fd, src, size) : IOFS_EINVAL;
+        TRACE("FILEIO write fd %u %u bytes from %08x: %d", fd, size, ptr, r);
+        break;
+    }
+    case 4: r = (int)iofs_lseek((int)rd32(in), (s32)rd32(in + 4), (int)rd32(in + 8)); TRACE("FILEIO lseek -> %d", r); break;
+    case 5: {
+        u8 data[1024]; memcpy(data, in + 8, sizeof data);
+        r = iofs_ioctl((int)rd32(in), rd32(in + 4), data);
+        LOG("FILEIO ioctl fd %d req %#x -> %d", (int)rd32(in), rd32(in + 4), r);
+        break;
+    }
+    case 6: name_at(in, 0, path); r = iofs_remove(path); LOG("FILEIO remove %s -> %d", path, r); break;
+    case 7: name_at(in, 0, path); r = iofs_mkdir(path, 0777); LOG("FILEIO mkdir %s -> %d", path, r); break;
+    case 8: name_at(in, 0, path); r = iofs_rmdir(path); LOG("FILEIO rmdir %s -> %d", path, r); break;
+    case 9: name_at(in, 0, path); r = iofs_dopen(path); LOG("FILEIO dopen %s -> %d", path, r); break;
+    case 10: r = iofs_close((int)rd32(in)); break;
+    case 11: {
+        IofsDirent d;
+        r = iofs_dread((int)rd32(in), &d);
+        if (r > 0) {
+            u8 de[300] = { 0 };
+            iofs_stat_legacy(&d.st, de);
+            memcpy(de + 40, d.name, 255);
+            sif_ee_write(rd32(in + 4), de, sizeof de);
+            r = (int)strlen(d.name);
+        }
+        TRACE("FILEIO dread -> %d", r);
+        break;
+    }
+    case 12: {
+        IofsStat st;
+        name_at(in, 4, path);
+        r = iofs_getstat(path, &st);
+        if (r >= 0) { u8 o[40]; iofs_stat_legacy(&st, o); sif_ee_write(rd32(in), o, 40); }
+        LOG("FILEIO getstat %s -> %d", path, r);
+        break;
+    }
+    case 13: {
+        IofsStat st = { 0 };
+        name_at(in, 44, path);
+        memcpy(&st.mode, in + 4, 4); memcpy(&st.attr, in + 8, 4);
+        memcpy(st.ctime, in + 16, 8); memcpy(st.atime, in + 24, 8); memcpy(st.mtime, in + 32, 8);
+        r = iofs_chstat(path, &st, rd32(in));
+        LOG("FILEIO chstat %s -> %d", path, r);
+        break;
+    }
+    case 14: name_at(in, 0, path); r = iofs_format(path, "", NULL, 0); LOG("FILEIO format %s -> %d", path, r); break;
+    default:
+        LOG("FILEIO fn %u (%u bytes) [%08x %08x %08x] %.64s", fno, insize, rd32(in), rd32(in + 4), rd32(in + 8), (const char *)in + 4);
+        r = -1;
+    }
+    wr32(out, (u32)r);
 }
 
 /* -------------------------------------------------------------------------------- CDVD */
