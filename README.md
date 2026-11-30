@@ -1,0 +1,103 @@
+# AntStation Toolkit (was ps2box)
+
+Shared toolkit for the PS2 ports, PSP to follow (see ANTSTATION.md; sibling of AntBox and AntiStatic):
+a static recompiler for the Emotion Engine plus an HLE runtime (kernel, SIF/IOP, DMA, hardware),
+on which each game builds. Started 2026-11-18 from Tokyo Xtreme Racer Zero's translator and
+runtime (the PCSX2-checked ones), with The Fast and the Furious's additions merged in.
+Maintained in a private true copy; the public repository is an audited export of it.
+
+Games on it: fastfurious-native (F&F), txr0-native (TXR0).
+
+## Layout
+
+```
+ps2box.mk         build rules a game's Makefile includes (sets BIN and ELF first)
+tools/
+  eec.py          EE (R5900) -> C translator: discovery, one C function per guest function
+  insntest.py     instruction check against PCSX2 (test ELF of a game's own encodings)
+  pcsx2run.sh     runs the flatpak PCSX2 headless with its own config; guards the user's PCSX2.ini
+  ghcheck.py      Ghidra cross-check of discovery
+  chdiso.py       read/extract/verify a CD-type CHD; `iso` writes the 2048-byte image
+  ps2elf.py       ELF sections, VU1 overlay table (.DVP.ovlytab)
+  eedis.py        instruction survey/disassembly (no rabbitizer needed)
+  discover.py     F&F's standalone discovery (its passes are now also in eec.py)
+runtime/
+  ee.h            CPU state and the operations generated code uses
+  mem.c/.h        4 GB guest window through the GS segment, RAM mirrors, scratchpad
+  kernel.c/.h     syscalls, threads as fibers, semaphores, INTC/DMAC handlers, alarms, VBLANK
+  hw.c            hardware registers, timers, INTC latch, VU0 control registers
+  dmac.c/.h       DMA controller (normal/chain/interleave, scratchpad); GIF/IPU to devstub.c
+  vif.c           VIF0/VIF1: VIFcodes, unpack, MPG uploads, XGKICK hand-off
+  vu1.c, vu.h     VU micro-mode interpreter (VU0/VU1 state, micro memory)
+  gif.c/.h        GIF PATH1/2/3: tags, PACKED/REGLIST/IMAGE into the GS (from ps2-native-recomp, MIT; NOTICE)
+  gs.c/.h, gs_mem.c, gs_raster.c  software GS, the checking reference: registers and display, local memory
+                  and transfers, rasterizer (from ps2-native-recomp, MIT; NOTICE)
+  sif.c, iop.c/.h IOP end of the SIF: commands, RPC, LOADFILE, IOP heap, CDVD, FILEIO
+  iopcore.c/.h, iop_kernel*.c, spu2.c/.h  the IOP core: a game's own IRX modules on an R3000 interpreter, IOP kernel
+                  and library HLE (cdvdman over cd.c: iop_kernel_cdvd.c), SPU2 (from ps2-native-recomp, MIT; NOTICE; record in runtime/IOP.md)
+  cd.c            sector reads from the game's disc image
+  pads.c/.h       every controller (SDL): merged for one player, slots by identity for two, VPADS test pads
+  pad.c/.h, mc.c  PADMAN, MCSERV (memory card as a host folder, ~/.local/share/<share_dir>/memcard/port0)
+  game.h          what a game supplies (g_game) and hooks the toolkit calls
+  weak.c          no-op defaults for parts not built yet
+  video.c/.h      SDL3 window + Vulkan swapchain presenter; --headless, --dump DIR (PNG frames); keyboard -> pad 0
+  movie.c/.h      native PSS player (libavcodec MPEG-2 + PCM audio) a game hooks in place of libmpeg/IPU
+  main.c          loads the ELF, starts the kernel
+third_party/sdl3  SDL3 build (from mclr-native; not in git)
+tests/insn_main.c harness for insntest.py
+tests/pads_test.c  controller checks (make -f tests/pads.mk check): late plug-in, unplug, silent pads, split
+tests/gs_test.c   software GS checks (105: swizzles, transfers, primitives, CLUT, display)
+tests/vu_vif_test.c VU/VIF regression checks (cases from ps2-native-recomp, MIT; see NOTICE)
+tests/iop_test.c, iop_cdvd_test.c, iop_harness.c, iop.mk  IOP core checks (cdvdman on a fake disc too) and the IRX harness (make -f tests/iop.mk check)
+tools/audit_public.py  fails on game programs, generated C, assets, private names, key material
+```
+
+PS1 layer (ps1/README.md is its layout and game interface, ps1/DESIGN.md the plan and results): Stage 1 the
+translator and instruction check, Stage 2 (2026-11-24) the runtime: BIOS HLE, interrupts, DMA, timers, CD-ROM,
+the GPU's command side, the interpreter for overlays and the GTE; AC3 boots its loader and ACE3.BIN headless.
+```
+ps1/tools/              psxc.py (R3000 -> C, exact load delays), psxdisc.py (ISO 9660), insncheck.py
+ps1/runtime/            cpu.h, main/mem/hw/dma/gpu/cdrom/spu/bios/interp/gte.c, game.h, weak.c
+ps1/ps1.mk              build rules a PS1 game includes
+ps1/tests/              instruction, GTE, hardware and ps1-tests checks; sdk/ for building ps1-tests programs
+```
+
+## Pinning (2026-11-23)
+Each game pins its own toolkit version: a git submodule at third_party/antstation (URL
+git@github.com:AntAir267/AntStation-Toolkit.git) checked out at a tag, `PS2BOX ?= third_party/antstation` in
+its Makefile, SDL3/.venv pointed at a local build. A chat changing toolkit code builds against the live folder
+(`make PS2BOX=<path to the toolkit checkout>`) until the change is tagged, then moves its pin. Release notes
+say "Regenerate: yes/no".
+
+## A PS2 game on AntStation
+
+```
+<game>/Makefile        BIN = name, ELF = path, include $(PS2BOX)/ps2box.mk
+<game>/game/*.c        defines `const Ps2Game g_game` (runtime/game.h): boot ELF name, share
+                       folder, disc image, LOADFILE version, the game's own RPC servers and SIF
+                       commands; plus its hooks (C called from PATCH_ENTRY)
+<game>/config/patches.py   PATCH_ENTRY / PATCH_AFTER / PATCH_JUMP (address -> C), HOOKS
+                       (prototypes), CODE_END (only for ELFs without section headers)
+<game>/config/extra_entries.txt   function starts found at run time
+```
+`make` regenerates `gen/` when eec.py or config/ changes, then builds `build/<BIN>`.
+Game files stay in `~/.local/share/<game>/` (disc/ with the ELF, the .iso, memcard/).
+Python: `.venv` has rabbitizer 1.16.2 (copied from txr0-native's venv, no download).
+
+## Who writes what (two chats share this folder)
+
+| Area | Owner |
+| --- | --- |
+| tools/eec.py, ee.h, kernel, SIF/IOP core, DMA, VIF1, VU1 | F&F chat |
+| movies (movie.c), presenter (video.c), GS renderer (gs/) | TXR0 chat |
+| each game's game/ and config/ | that game's chat |
+
+Two chats never edit the same file at once: change a file the other side owns only after telling
+it. Each fix to shared code gets a line in the ports' shared FIXES.md.
+
+## Decisions
+
+Recorded in the games' DESIGN.md files until this toolkit has its own: translator and runtime in
+txr0-native/DESIGN.md (instruction check, float mode, SIF/IOP HLE, IRQ checks at back-edges);
+libkernel patches, the syscall table in guest memory, eret, MAC flags, vtable and gap discovery
+in fastfurious-native/DESIGN.md.

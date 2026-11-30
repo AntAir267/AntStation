@@ -1,0 +1,56 @@
+The AntStation Toolkit's own code is released under the Unlicense (LICENSE). Files taken from
+other projects keep their licences and are listed here, each with its source, licence and the
+commit it came from. Code borrowed later (planned: ps2-native-recomp, MIT; Play!, BSD-2-Clause)
+is added to this list in the same commit that brings it in.
+
+Not in the repository, used at build time:
+    third_party/sdl3      SDL3 (zlib licence), a local build copied from mclr-native
+    rabbitizer            the MIPS decoder, MIT licence, installed in .venv from pip
+
+Taken from ps2-native-recomp (https://github.com/exoteric33/ps2-native-recomp, commit 9b0eef1),
+MIT licence, "Copyright (c) 2026 Samir Nuri" and "Copyright (c) 2026 exoteric33"; licence text in
+LICENSES/LICENSE.ps2-native-recomp:
+    tests/vu_vif_test.c   test cases only (micro-program instruction words, VIFcode streams and
+                          expected results) from its tests/test_vu_regression.cpp and
+                          tests/vif_cycle.cpp; the harness is ours. runtime/vif.c and vu1.c are
+                          our own code (its design was read for comparison, no code taken).
+    runtime/vu_ops.h      the pair timing (VfUse, vf_use, vu_issue, vu_retire: which lanes and
+                          registers a pair reads and writes, stalls, Q/P latencies) and the
+                          time-stamped flags, ported to C from its runtime/src/vu_micro.cpp
+                          (vf_use and FlagPipe) (F&F chat, 2026-11-24).
+    runtime/gif.c, gif.h, gs.c, gs.h, gs_mem.c, gs_raster.c
+                          the software GS, adapted and ported to C (TXR0 chat, 2026-11-18) from its
+                          runtime/src/gs/gs.cpp, gs.hpp, gif.cpp, gif.hpp and raster.cpp at the same
+                          commit; changed: exact integer triangle edges, local->local copies in TRXPOS
+                          order, a 512x16 CLUT, both display circuits blended, immediate FINISH. Each
+                          file's header names its sources. tests/gs_test.c is our own.
+    runtime/iopcore.c, iopcore.h, iop_kernel.c, iop_kernel_hw.c, iop_kernel_libs.c, iop_kernel_sif.c,
+    runtime/iop_kernel_cdvd.c, runtime/spu2.c, spu2.h
+                          the IOP core (AntStation chat, 2026-11-18): R3000 interpreter, IOP kernel and
+                          library HLE, IOP hardware/DMA and SIF IOP side, SPU2; ported to C from its
+                          runtime/src/iop/cpu.cpp, kernel.cpp, libs.cpp, hw.cpp, sif.cpp and spu2.cpp at
+                          the same commit; iop_kernel_cdvd.c (cdvdman, AntStation chat, 2026-11-18) from
+                          its cdvd.cpp at the same commit (sceCdGetToc and the tests are ours). Each file's header names its sources and what changed;
+                          runtime/IOP.md is the record. tests/iop_test.c takes instruction encodings and
+                          the module image layout from its tests/iop_decode.cpp and iop_thbase.cpp; its
+                          checks, and tests/iop_harness.c, iop_stubs.h and iop.mk, are ours.
+
+Taken from RecompOne (https://github.com/BlackLabelHQ/RecompOne, commit 1c28ad4),
+MIT licence, "Copyright (c) 2026 flaffy"; licence text in LICENSES/LICENSE.recompone:
+    ps1/runtime/gte.c     the GTE's arithmetic core (commands, UNR division, saturation and flags, register
+                          read/write quirks) ported to C from RecompOne.Runtime/Hardware/Gte.cs (AntStation
+                          chat, 2026-11-24); changed to match ps1-tests' console results (44-bit partial sums,
+                          MVMVA's mx=3 matrix, the depth cue's first-stage flags), its float/camera/interpolation
+                          side left out. The header names the source and the changes.
+    ps1/runtime/mdec.c    the MDEC (commands, run-length decode, quantisation, IDCT, YUV->RGB, status) ported to C
+                          from RecompOne.Runtime/Hardware/Mdec.cs (AntStation chat, 2026-11-24); changed: an
+                          output buffer DMA1 waits on, the current-block status bits. The header names the changes.
+
+Used from ps1-tests (https://github.com/JaCzekanski/ps1-tests, commit f727802), MIT licence,
+"Copyright (c) 2020 Jakub Czekański"; licence text in LICENSES/LICENSE.ps1-tests. Not copied into the
+repository: ps1/tests/ps1.mk compiles its gte/test-all, dma/otc-test, gpu/* and common/ sources from work/ref at
+build time; ps1/tests/gpu_tests.sh compares with its gpu/*/vram.png and psx.log files there. ps1/tests/hw_test.c restates otc-test's assertions against our registers (our code).
+
+Read as the behaviour reference for ps1/runtime/bios.c, no code taken: OpenBIOS from PCSX-Redux
+(https://github.com/pcsx-redux/nugget, openbios/, commit 56e2e25), MIT licence,
+"Copyright (c) 2019 PCSX-Redux authors"; licence text in LICENSES/LICENSE.openbios.

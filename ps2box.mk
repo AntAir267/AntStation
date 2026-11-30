@@ -1,0 +1,54 @@
+# ps2box build rules, included by each game's Makefile, which sets:
+#   BIN  = binary name (build/$(BIN))
+#   ELF  = path to the game's ELF (in ~/.local/share/<game>/disc)
+# The game's own C goes in game/*.c (g_game, its IOP modules, hooks); its translator settings in
+# config/ (patches.py, extra_entries.txt). gen/ and build/ are generated.
+PS2BOX ?= $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
+PY     ?= $(PS2BOX)/.venv/bin/python -I
+ifeq ($(origin CC),default)
+CC = clang-20
+endif
+O      ?= build
+MARCH  ?= -march=x86-64-v2
+JOBS   ?= 8
+INC      = -I$(PS2BOX)/runtime -Igen -Igame
+GENFLAGS = -O2 -fno-strict-aliasing -fwrapv -fno-math-errno -ffp-contract=off -fno-stack-protector -fomit-frame-pointer -fno-exceptions -fvisibility=hidden $(MARCH) -w -g1 $(INC)
+# window, Vulkan presenter and movies (runtime/video.c, movie.c): SDL3 is a local build in
+# third_party/sdl3 (copied from mclr-native), FFmpeg (libavcodec; YUV->RGBA is done in movie.c) is the system's
+SDL3    ?= $(PS2BOX)/third_party/sdl3
+RTFLAGS  = -O2 -g -fno-strict-aliasing -fwrapv -fno-math-errno -ffp-contract=off $(MARCH) -Wall -Wno-unused-function $(INC) -I$(SDL3)/include $(shell pkg-config --cflags libavcodec) $(RTEXTRA)
+RT_SRC  := $(wildcard $(PS2BOX)/runtime/*.c)
+RT_OBJ  := $(RT_SRC:$(PS2BOX)/runtime/%.c=$(O)/rt/%.o)
+GAME_SRC := $(wildcard game/*.c)
+GAME_OBJ := $(GAME_SRC:game/%.c=$(O)/game/%.o)
+GEN_SRC  = $(wildcard gen/f_*.c gen/vu_progs.c) gen/dispatch.c
+GEN_OBJ  = $(GEN_SRC:gen/%.c=$(O)/gen/%.o)
+LIBS    ?= -lm -lpthread -lvulkan -L$(SDL3)/lib -lSDL3 -Wl,-rpath,$(SDL3)/lib $(shell pkg-config --libs libavcodec libavutil) $(LIBEXTRA)
+
+all: gen/stamp
+	$(MAKE) -j$(JOBS) $(O)/$(BIN)
+
+gen/stamp: $(PS2BOX)/tools/eec.py $(PS2BOX)/tools/vuc.py $(wildcard config/*)
+	@mkdir -p $(O) gen
+	$(PY) $(PS2BOX)/tools/eec.py $(ELF) gen config > $(O)/eec.log
+	$(PY) $(PS2BOX)/tools/vuc.py $(ELF) gen config > $(O)/vuc.log
+	touch $@
+
+$(O)/gen/%.o: gen/%.c gen/funcs.h $(PS2BOX)/runtime/ee.h
+	@mkdir -p $(O)/gen
+	$(CC) $(GENFLAGS) -c $< -o $@
+$(O)/rt/%.o: $(PS2BOX)/runtime/%.c $(wildcard $(PS2BOX)/runtime/*.h) gen/image.h
+	@mkdir -p $(O)/rt
+	$(CC) $(RTFLAGS) -c $< -o $@
+$(O)/game/%.o: game/%.c $(wildcard $(PS2BOX)/runtime/*.h) $(wildcard game/*.h) gen/image.h
+	@mkdir -p $(O)/game
+	$(CC) $(RTFLAGS) -c $< -o $@
+# the translated VU programs inline the VU runtime: rebuild them when it changes (a stale
+# vu_progs.o kept the old flag timing on the farm, 2026-11-24)
+$(O)/gen/vu_progs.o: $(PS2BOX)/runtime/vu_ops.h $(PS2BOX)/runtime/vu.h $(PS2BOX)/runtime/kernel.h
+$(O)/$(BIN): $(GEN_OBJ) $(RT_OBJ) $(GAME_OBJ)
+	$(CC) -g -rdynamic -o $@ $^ $(LIBS)
+
+clean:
+	rm -rf $(O) gen
+.PHONY: all clean

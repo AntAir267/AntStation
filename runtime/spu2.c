@@ -1,0 +1,731 @@
+/* SPU2: two cores of 24 voices each (ADPCM decode, pitch with linear interpolation, ADSR envelope, volume
+   sweeps, noise), sound memory with its register and DMA ports (PIO through TSA/data, block DMA on IOP
+   channels 4 and 7, auto-DMA stream input), IRQA, the output rings in sound memory, and the reverb. One batch
+   of 32 samples every 32 * 768 IOP cycles (48 kHz), on the IOP core's clock. Output: an SDL3 audio stream
+   (unless headless) and PS2_SPU2_WAV=path (a 48 kHz 16-bit stereo WAV, for headless checks).
+
+   Ported to C from ps2-native-recomp (runtime/src/iop/spu2.cpp: Envelope, decode_block, key_on,
+   update_envelope, volume, routing, run_noise, render_voice, feed_input, render_input, run_reverb,
+   write_rings, tick, read/write_voice, key, read/write_core, master_reg, read/write_global, dma, dma_stop,
+   align_input, the WAV writer), MIT licence:
+     Copyright (c) 2026 Samir Nuri
+     Copyright (c) 2026 exoteric33
+   (licence text in LICENSES/LICENSE.ps2-native-recomp).
+
+   Changes from the original: C; the problem-report counters (summary(), buckets) are replaced by a few totals
+   (spu2_stats); no PS2_TRACE_* switches, no save states; the auto-DMA queue is a fixed ring; the block-end
+   flags live in the voice. */
+#include "iopcore.h"
+#include "spu2.h"
+#ifndef SPU2_NO_SDL
+#include <SDL3/SDL.h>
+#endif
+
+#define RAM_WORDS (1u << 20)
+#define RAM_MASK (RAM_WORDS - 1)
+#define CYCLES_PER_SAMPLE 768u
+#define BATCH 32u
+#define INPUT_FRAMES 512u
+#define SPU_LINE 9u
+#define RING_WORDS 0x200u
+static const u32 input_base[2] = { 0x2000u, 0x2400u };
+
+enum { P_OFF, P_ATTACK, P_DECAY, P_SUSTAIN, P_RELEASE };
+
+typedef struct Envelope { int counter; s32 level; } Envelope;
+
+static s32 clampi(s32 v, s32 lo, s32 hi) { return v < lo ? lo : v > hi ? hi : v; }
+static s16 clamp16(s32 v) { return (s16)clampi(v, -32768, 32767); }
+
+static void env_step(Envelope *e, int rate, int decrease, int exponential) {
+    const int shift = rate >> 2;
+    int cycles = 1 << (shift - 11 > 0 ? shift - 11 : 0);
+    if (exponential && !decrease && e->level > 0x6000) cycles *= 4;
+    if (++e->counter < cycles) return;
+    e->counter = 0;
+    int delta = (decrease ? -8 + (rate & 3) : 7 - (rate & 3)) * (1 << (11 - shift > 0 ? 11 - shift : 0));
+    /* an exponential decrease scales with a shift, which rounds down (a division would stop a release short) */
+    if (exponential && decrease) delta = (delta * e->level) >> 15;
+    e->level = clampi(e->level + delta, 0, 0x7FFF);
+}
+
+typedef struct Voice {
+    u16 voll, volr, pitch, adsr1, adsr2;
+    Envelope vol[2];
+    u32 ssa, lsax, next, block[2];
+    int lsax_written, key_on, end;
+    int phase;
+    Envelope env;
+    s16 buffer[56];
+    s32 s1, s2;
+    u32 position;
+    int block_end[2];
+} Voice;
+
+typedef struct Transfer { u32 madr, bytes; int channel; } Transfer;
+
+typedef struct Core {
+    Voice voices[24];
+    u16 attr, admas;
+    u32 irqa, tsa;
+    u16 mvol[2], bvol[2], avol[2], evol[2];
+    int irq;
+    s16 input[INPUT_FRAMES][2];
+    u32 input_read, input_count;
+    Transfer transfers[64];
+    int t_head, t_count;
+    u16 regs[0x200];
+    u32 statx_settling;
+} Core;
+
+static u16 *ram;
+static Core cores[2];
+static u16 spdif_out, spdif_mode, spdif_media;
+static u64 next_tick;
+static int tick_pending;
+static Spu2Stats stats;
+void (*g_spu2_sink)(const s16 *samples, u32 frames);
+const Spu2Stats *spu2_stats(void) { return &stats; }
+
+/* --------------------------------------------------------------------------------- output */
+static FILE *wav;
+static u64 wav_frames, wav_synced;
+static void wav_header(void) {
+    const u32 bytes = (u32)(wav_frames * 4);
+    const u32 w[] = { 0x46464952u, 36 + bytes, 0x45564157u, 0x20746D66u, 16, 0x00020001u, 48000, 48000 * 4, 0x00100004u, 0x61746164u, bytes };
+    fseek(wav, 0, SEEK_SET);
+    fwrite(w, 4, sizeof w / 4, wav);
+    fseek(wav, 0, SEEK_END);
+    fflush(wav);
+    wav_synced = wav_frames;
+}
+static void wav_write(const s16 *s, u32 frames) {
+    if (!wav || wav_frames + frames > (0xFFFFFFFFull - 36) / 4) return;
+    fwrite(s, 4, frames, wav);
+    wav_frames += frames;
+    if (wav_frames - wav_synced >= 48000) wav_header();
+}
+void spu2_close(void) {
+    if (!wav) return;
+    wav_header();
+    fclose(wav);
+    wav = NULL;
+    LOG("[spu2] wrote %llu samples (%.2f s) of sound", (unsigned long long)wav_frames, wav_frames / 48000.0);
+}
+
+#ifndef SPU2_NO_SDL
+int video_headless(void);
+static SDL_AudioStream *stream;
+static int stream_tried;
+static void sdl_out(const s16 *s, u32 frames) {
+    if (!stream_tried) {
+        stream_tried = 1;
+        if (video_headless() || getenv("PS2_SPU2_NOAUDIO")) return;
+        SDL_AudioSpec spec = { SDL_AUDIO_S16LE, 2, 48000 };
+        if (SDL_InitSubSystem(SDL_INIT_AUDIO)) stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+        if (stream) { SDL_ResumeAudioStreamDevice(stream); LOG("[spu2] sound out through SDL at 48 kHz"); }
+        else LOG("[spu2] no audio device: %s", SDL_GetError());
+    }
+    if (!stream) return;
+    /* the IOP follows the EE clock; keep at most about 0.2 s queued and drop the rest */
+    if (SDL_GetAudioStreamQueued(stream) > 48000 * 4 / 5) return;
+    SDL_PutAudioStreamData(stream, s, (int)frames * 4);
+}
+#endif
+
+/* ------------------------------------------------------------------------------- the chip */
+static void check_irq(u32 address, u32 words) {
+    for (int i = 0; i < 2; i++) {
+        Core *k = &cores[i];
+        if (!(k->attr & 0x40u) || k->irq) continue;
+        if (((k->irqa - address) & RAM_MASK) >= words) continue;
+        k->irq = 1;
+        iop_hw_raise(SPU_LINE);
+    }
+}
+
+static void decode_block(Voice *v, s16 *out) {
+    static const int filter_k[5][2] = { { 0, 0 }, { 60, 0 }, { 115, -52 }, { 98, -55 }, { 122, -60 } };
+    const u32 at = v->next & RAM_MASK;
+    const u16 header = ram[at];
+    const int shift = header & 0xF, filter = ((header >> 4) & 0xF) < 4 ? (header >> 4) & 0xF : 4;
+    const unsigned flags = header >> 8;
+    for (int i = 0; i < 28; ++i) {
+        const u16 word = ram[(at + 1 + (u32)i / 4) & RAM_MASK];
+        s32 sample = (s16)(((word >> ((i & 3) * 4)) & 0xF) << 12) >> shift;
+        sample += (v->s1 * filter_k[filter][0] + v->s2 * filter_k[filter][1] + 32) >> 6;
+        sample = clampi(sample, -32768, 32767);
+        v->s2 = v->s1;
+        v->s1 = sample;
+        out[i] = (s16)sample;
+    }
+    const int which = out == v->buffer ? 0 : 1;
+    v->block[which] = at;
+    v->block_end[which] = (flags & 1u) != 0;
+    if ((flags & 4u) && !v->lsax_written) v->lsax = at;
+    v->next = (flags & 1u) ? v->lsax : ((at + 8) & RAM_MASK);
+}
+
+static void key_on(Voice *v) {
+    v->key_on = 0;
+    v->lsax_written = 0;
+    v->end = 0;
+    v->next = v->ssa;
+    v->s1 = v->s2 = 0;
+    v->position = 0;
+    v->phase = P_ATTACK;
+    v->env = (Envelope){ 0, 0 };
+    decode_block(v, v->buffer);
+    decode_block(v, v->buffer + 28);
+    check_irq(v->block[0], 8);
+}
+
+static void update_envelope(Voice *v) {
+    Envelope *e = &v->env;
+    switch (v->phase) {
+    case P_ATTACK:
+        env_step(e, (v->adsr1 >> 8) & 0x7F, 0, (v->adsr1 & 0x8000u) != 0);
+        if (e->level >= 0x7FFF) v->phase = P_DECAY;
+        break;
+    case P_DECAY:
+        env_step(e, ((v->adsr1 >> 4) & 0xF) << 2, 1, 1);
+        if (e->level <= ((v->adsr1 & 0xF) + 1) * 0x800) v->phase = P_SUSTAIN;
+        break;
+    case P_SUSTAIN:
+        env_step(e, (v->adsr2 >> 6) & 0x7F, (v->adsr2 & 0x4000u) != 0, (v->adsr2 & 0x8000u) != 0);
+        break;
+    case P_RELEASE:
+        env_step(e, (v->adsr2 & 0x1F) << 2, 1, (v->adsr2 & 0x20u) != 0);
+        if (e->level <= 0) v->phase = P_OFF;
+        break;
+    default: break;
+    }
+}
+
+static s32 volume(u16 reg, Envelope *e) {
+    if (!(reg & 0x8000u)) return (s16)(reg << 1);
+    env_step(e, reg & 0x7F, (reg & 0x2000u) != 0, (reg & 0x4000u) != 0);
+    return e->level;
+}
+
+/* where a core sends its sound: VMIXL/R dry, VMIXEL/ER into the reverb, MMIX bits for the voices and the
+   stream input; the reverb only while ATTR bit 7 is set */
+typedef struct Routing { u32 dry[2], wet[2]; int input_wet[2]; int reverb; } Routing;
+static Routing routing(const Core *k) {
+#define PAIR(off) ((u32)k->regs[(off) >> 1] | (u32)(k->regs[((off) + 2) >> 1] & 0xFFu) << 16)
+    const u16 mmix = k->regs[0x198 >> 1];
+    Routing r = { { 0, 0 }, { 0, 0 }, { 0, 0 }, 0 };
+    r.reverb = (k->attr & 0x80u) != 0;
+    r.dry[0] = PAIR(0x188);
+    r.dry[1] = PAIR(0x190);
+    if (r.reverb) {
+        r.wet[0] = (mmix & 0x200u) ? PAIR(0x18C) : 0;
+        r.wet[1] = (mmix & 0x100u) ? PAIR(0x194) : 0;
+        r.input_wet[0] = (mmix & 0x20u) != 0;
+        r.input_wet[1] = (mmix & 0x10u) != 0;
+    }
+#undef PAIR
+    return r;
+}
+
+/* the noise generator (psx-spx "SPU Noise Generator"); its state in two unused register words */
+#define NOISE_LEVEL 0x3D0
+#define NOISE_TIMER 0x3D2
+static void run_noise(Core *k, s16 *out) {
+    const unsigned clock = (k->attr >> 8) & 0x3Fu, step = 4 + (clock & 3u), reload = 0x20000u >> (clock >> 2);
+    u16 level = k->regs[NOISE_LEVEL >> 1];
+    s32 timer = (s32)((u32)k->regs[NOISE_TIMER >> 1] | (u32)k->regs[(NOISE_TIMER + 2) >> 1] << 16);
+    if (timer > (s32)reload) timer = (s32)reload;
+    for (unsigned n = 0; n < BATCH; ++n) {
+        timer -= (s32)step;
+        if (timer < 0) {
+            const unsigned parity = ((level >> 15) ^ (level >> 12) ^ (level >> 11) ^ (level >> 10) ^ 1u) & 1u;
+            level = (u16)(level << 1 | parity);
+            timer += (s32)reload;
+            if (timer < 0) timer += (s32)reload;
+        }
+        out[n] = (s16)level;
+    }
+    k->regs[NOISE_LEVEL >> 1] = level;
+    k->regs[NOISE_TIMER >> 1] = (u16)timer;
+    k->regs[(NOISE_TIMER + 2) >> 1] = (u16)((u32)timer >> 16);
+}
+
+static void render_voice(Voice *v, unsigned voice, const Routing *route, s32 (*dry)[2], s32 (*wet)[2], s16 *raw, const s16 *noise) {
+    if (v->key_on) key_on(v);
+    const u32 bit = 1u << voice;
+    const u32 step = v->pitch < 0x3FFFu ? v->pitch : 0x3FFFu;
+    const int sweep_l = (v->voll & 0x8000u) != 0, sweep_r = (v->volr & 0x8000u) != 0;
+    const s32 fixed_l = (s16)(v->voll << 1), fixed_r = (s16)(v->volr << 1);
+    u32 position = v->position;
+    for (unsigned n = 0; n < BATCH; ++n) {
+        if (v->phase == P_OFF) break;
+        const u32 index = position >> 12, frac = position & 0xFFFu;
+        const s32 sample = noise ? noise[n] : (v->buffer[index] * (s32)(0x1000 - frac) + v->buffer[index + 1] * (s32)frac) >> 12;
+        position += step;
+        while ((position >> 12) >= 28) {
+            position -= 28u << 12;
+            memmove(v->buffer, v->buffer + 28, 28 * sizeof(s16));
+            if (v->block_end[0]) {
+                v->end = 1;
+                if (!((ram[v->block[0] & RAM_MASK] >> 8) & 2u)) { v->phase = P_RELEASE; v->env.level = 0; }
+            }
+            v->block[0] = v->block[1];
+            v->block_end[0] = v->block_end[1];
+            v->position = position;
+            check_irq(v->block[0], 8);
+            decode_block(v, v->buffer + 28);
+        }
+        update_envelope(v);
+        const s32 out = sample * v->env.level >> 15;
+        if (raw) raw[n] = clamp16(out);
+        const s32 l = out * (sweep_l ? volume(v->voll, &v->vol[0]) : fixed_l) >> 15;
+        const s32 r = out * (sweep_r ? volume(v->volr, &v->vol[1]) : fixed_r) >> 15;
+        if (route->dry[0] & bit) dry[n][0] += l;
+        if (route->dry[1] & bit) dry[n][1] += r;
+        if (route->wet[0] & bit) wet[n][0] += l;
+        if (route->wet[1] & bit) wet[n][1] += r;
+    }
+    v->position = position;
+}
+
+static void feed_input(int core) {
+    Core *k = &cores[core];
+    while (k->t_count && k->input_count + 256 <= INPUT_FRAMES) {
+        Transfer *t = &k->transfers[k->t_head];
+        const u32 chunk = t->bytes < 1024 ? t->bytes : 1024;
+        const u32 frames = chunk / 4 ? chunk / 4 : 1;
+        u8 src[1024];
+        for (u32 i = 0; i < chunk; ++i) src[i] = *iop_ram_ptr(t->madr + i);
+        for (u32 i = 0; i < frames; ++i) {
+            s16 l, r;
+            memcpy(&l, src + i * 2, 2);
+            memcpy(&r, src + chunk / 2 + i * 2, 2);
+            const u32 slot = (k->input_read + k->input_count + i) % INPUT_FRAMES;
+            k->input[slot][0] = l;
+            k->input[slot][1] = r;
+            ram[input_base[core] + slot] = (u16)l;
+            ram[input_base[core] + 0x200 + slot] = (u16)r;
+        }
+        k->input_count += frames;
+        stats.adma_bytes += chunk;
+        t->madr += chunk;
+        t->bytes -= chunk;
+        /* the channel's address register moves on with each piece taken (libsd's BlockTransStatus reads it) */
+        if (t->channel >= 0 && k->t_count == 1) iop_hw_dma_progress((unsigned)t->channel, t->madr);
+        if (!t->bytes) {
+            const int channel = t->channel;
+            k->t_head = (k->t_head + 1) % 64;
+            k->t_count--;
+            if (channel >= 0) iop_schedule(iop_now() + 32, (IopJob){ IOP_JOB_DMA_DONE, (u32)channel, 0, 0, 0 });
+        }
+    }
+}
+
+static void render_input(int core, const Routing *route, s32 *dry, s32 *wet, s16 *raw_l, s16 *raw_r) {
+    Core *k = &cores[core];
+    if (!k->input_count) return;
+    const u32 slot = k->input_read;
+    check_irq(input_base[core] + slot, 1);
+    *raw_l = k->input[slot][0];
+    *raw_r = k->input[slot][1];
+    const s32 l = k->input[slot][0] * (s16)k->bvol[0] >> 15, r = k->input[slot][1] * (s16)k->bvol[1] >> 15;
+    dry[0] += l;
+    dry[1] += r;
+    if (route->input_wet[0]) wet[0] += l;
+    if (route->input_wet[1]) wet[1] += r;
+    k->input_read = (k->input_read + 1) % INPUT_FRAMES;
+    --k->input_count;
+}
+
+static s32 master(u16 reg) { return reg & 0x8000u ? 0x7FFF : (s16)(reg << 1); }
+
+/* The reverb (psx-spx "SPU Reverb"): a ring from ESA to EEA, same-side and cross reflections, four combs, two
+   all-pass filters; one step per two output samples; register places as the original read them from libsd's
+   presets (22 addresses from 0x2e4, 10 volumes kept at 0x3e4 of the register array). */
+enum { R_APF1_SIZE, R_APF2_SIZE, R_SAME_L_DST, R_SAME_R_DST, R_COMB1_L, R_COMB1_R, R_COMB2_L, R_COMB2_R, R_SAME_L_SRC, R_SAME_R_SRC,
+       R_DIFF_L_DST, R_DIFF_R_DST, R_COMB3_L, R_COMB3_R, R_COMB4_L, R_COMB4_R, R_DIFF_L_SRC, R_DIFF_R_SRC, R_APF1_L_DST, R_APF1_R_DST,
+       R_APF2_L_DST, R_APF2_R_DST };
+enum { V_IIR, V_COMB1, V_COMB2, V_COMB3, V_COMB4, V_WALL, V_APF1, V_APF2, V_IN_L, V_IN_R };
+static s32 mul15(s32 sample, u16 vol) { return sample * (s16)vol >> 15; }
+
+typedef struct RevCtx { u32 start; u64 size, at; } RevCtx;
+static u16 *cell(const RevCtx *x, u32 offset, int adjust) { return &ram[x->start + (x->at + offset + x->size + (u64)(s64)adjust) % x->size]; }
+static void reflect(const RevCtx *x, const u16 *vol, s32 input, u32 source, u32 target) {
+    const s32 before = (s16)*cell(x, target, -1);
+    const s32 sum = input + mul15((s16)*cell(x, source, 0), vol[V_WALL]) - before;
+    *cell(x, target, 0) = (u16)clamp16(mul15(sum, vol[V_IIR]) + before);
+}
+static s32 side(const RevCtx *x, const u16 *vol, const u32 *address, unsigned c1, unsigned c2, unsigned c3, unsigned c4, unsigned apf1, unsigned apf2) {
+    s32 o = mul15((s16)*cell(x, address[c1], 0), vol[V_COMB1]) + mul15((s16)*cell(x, address[c2], 0), vol[V_COMB2]) +
+            mul15((s16)*cell(x, address[c3], 0), vol[V_COMB3]) + mul15((s16)*cell(x, address[c4], 0), vol[V_COMB4]);
+    o = clamp16(o);
+    const u32 back1 = address[R_APF1_SIZE], back2 = address[R_APF2_SIZE];
+    const s32 d1 = (s16)*cell(x, address[apf1] + (u32)x->size - back1 % (u32)x->size, 0);
+    o = clamp16(o - mul15(d1, vol[V_APF1]));
+    *cell(x, address[apf1], 0) = (u16)o;
+    o = clamp16(mul15(o, vol[V_APF1]) + d1);
+    const s32 d2 = (s16)*cell(x, address[apf2] + (u32)x->size - back2 % (u32)x->size, 0);
+    o = clamp16(o - mul15(d2, vol[V_APF2]));
+    *cell(x, address[apf2], 0) = (u16)o;
+    return clamp16(mul15(o, vol[V_APF2]) + d2);
+}
+static void run_reverb(Core *k, u64 step_base, s32 (*in)[2], s32 (*out)[2], s32 *last) {
+#define REG32(off) ((u32)k->regs[(off) >> 1] << 16 | k->regs[((off) + 2) >> 1])
+    const u32 start = REG32(0x2E0) & RAM_MASK, end = (((u32)k->regs[0x33C >> 1] << 16) | 0xFFFFu) & RAM_MASK;
+    const u64 size = end >= start ? end - start + 1u : 0u;
+    if (size < 64) { for (unsigned n = 0; n < BATCH; ++n) out[n][0] = out[n][1] = 0; return; }
+    u32 address[22];
+    for (unsigned i = 0; i < 22; ++i) address[i] = REG32(0x2E4 + i * 4);
+#undef REG32
+    const u16 *vol = &k->regs[0x3E4 >> 1];
+    for (unsigned t = 0; t < BATCH / 2; ++t) {
+        const RevCtx x = { start, size, (step_base + t) % size };
+        const s32 in_l = mul15((in[t * 2][0] + in[t * 2 + 1][0]) / 2, vol[V_IN_L]), in_r = mul15((in[t * 2][1] + in[t * 2 + 1][1]) / 2, vol[V_IN_R]);
+        reflect(&x, vol, in_l, address[R_SAME_L_SRC], address[R_SAME_L_DST]);
+        reflect(&x, vol, in_r, address[R_SAME_R_SRC], address[R_SAME_R_DST]);
+        reflect(&x, vol, in_l, address[R_DIFF_R_SRC], address[R_DIFF_L_DST]);
+        reflect(&x, vol, in_r, address[R_DIFF_L_SRC], address[R_DIFF_R_DST]);
+        const s32 left = side(&x, vol, address, R_COMB1_L, R_COMB2_L, R_COMB3_L, R_COMB4_L, R_APF1_L_DST, R_APF2_L_DST);
+        const s32 right = side(&x, vol, address, R_COMB1_R, R_COMB2_R, R_COMB3_R, R_COMB4_R, R_APF1_R_DST, R_APF2_R_DST);
+        out[t * 2][0] = (last[0] + left) / 2;
+        out[t * 2][1] = (last[1] + right) / 2;
+        out[t * 2 + 1][0] = left;
+        out[t * 2 + 1][1] = right;
+        last[0] = left;
+        last[1] = right;
+    }
+}
+
+/* each core streams into fixed rings in sound memory (input, voices 1 and 3, dry and wet sums); games use
+   IRQA on them as a clock */
+static void write_rings(int core, s16 (*rings)[BATCH]) {
+    const u32 pos = (u32)(next_tick / (BATCH * CYCLES_PER_SAMPLE) % (RING_WORDS / BATCH) * BATCH);
+    for (u32 r = 0; r < 8; ++r) {
+        const u32 at = (r < 4 ? 0u : 0x1000u) + (u32)core * 0x800u + (r & 3u) * RING_WORDS + pos;
+        for (unsigned n = 0; n < BATCH; ++n) ram[at + n] = (u16)rings[r][n];
+        check_irq(at, BATCH);
+    }
+}
+
+static void tick(void) {
+    s16 out[BATCH * 2];
+    static s32 sum[2][BATCH][2], wet[2][BATCH][2], echo[2][BATCH][2];
+    static s16 rings[2][8][BATCH];
+    static s32 last_echo[2][2];
+    memset(sum, 0, sizeof sum); memset(wet, 0, sizeof wet); memset(echo, 0, sizeof echo); memset(rings, 0, sizeof rings);
+    for (int c = 0; c < 2; ++c) {
+        const Routing route = routing(&cores[c]);
+        s16 noise[BATCH];
+        run_noise(&cores[c], noise);
+        const u32 non = cores[c].regs[0x184 >> 1] | (u32)(cores[c].regs[0x186 >> 1] & 0xFFu) << 16;
+        for (int i = 0; i < 24; ++i) {
+            Voice *v = &cores[c].voices[i];
+            if (!v->key_on && v->phase == P_OFF) continue;
+            render_voice(v, (unsigned)i, &route, sum[c], wet[c], i == 1 ? rings[c][2] : i == 3 ? rings[c][3] : NULL, (non >> i) & 1u ? noise : NULL);
+        }
+        for (unsigned n = 0; n < BATCH; ++n) { rings[c][4][n] = clamp16(sum[c][n][0]); rings[c][5][n] = clamp16(sum[c][n][1]); }
+        s16 unused[2];
+        for (unsigned n = 0; n < BATCH; ++n)
+            render_input(c, &route, sum[c][n], wet[c][n], c ? &unused[0] : &rings[0][0][n], c ? &unused[1] : &rings[0][1][n]);
+        if (route.reverb) {
+            run_reverb(&cores[c], next_tick / (2 * CYCLES_PER_SAMPLE), wet[c], echo[c], last_echo[c]);
+            for (unsigned n = 0; n < BATCH; ++n) {
+                rings[c][6][n] = clamp16(wet[c][n][0]);
+                rings[c][7][n] = clamp16(wet[c][n][1]);
+                sum[c][n][0] += echo[c][n][0] * master(cores[c].evol[0]) >> 15;
+                sum[c][n][1] += echo[c][n][1] * master(cores[c].evol[1]) >> 15;
+            }
+        }
+    }
+    for (unsigned n = 0; n < BATCH; ++n) {
+        s32 mix[2] = { 0, 0 };
+        for (int c = 0; c < 2; ++c) {
+            const s32 l = sum[c][n][0] * master(cores[c].mvol[0]) >> 15, r = sum[c][n][1] * master(cores[c].mvol[1]) >> 15;
+            if (!c) { rings[1][0][n] = clamp16(l); rings[1][1][n] = clamp16(r); }
+            mix[0] += l;
+            mix[1] += r;
+        }
+        out[n * 2] = clamp16(mix[0]);
+        out[n * 2 + 1] = clamp16(mix[1]);
+        for (int ch = 0; ch < 2; ch++) {
+            const s32 a = out[n * 2 + ch] < 0 ? -out[n * 2 + ch] : out[n * 2 + ch];
+            if ((u32)a > stats.peak) stats.peak = (u32)a;
+            stats.sum_squares += (double)out[n * 2 + ch] * out[n * 2 + ch];
+        }
+    }
+    stats.frames += BATCH;
+    write_rings(0, rings[0]);
+    write_rings(1, rings[1]);
+    wav_write(out, BATCH);
+#ifndef SPU2_NO_SDL
+    sdl_out(out, BATCH);
+#endif
+    if (g_spu2_sink) g_spu2_sink(out, BATCH);
+    feed_input(0);
+    feed_input(1);
+    next_tick += BATCH * CYCLES_PER_SAMPLE;
+    iop_schedule(next_tick, (IopJob){ IOP_JOB_SPU_TICK, 0, 0, 0, 0 });
+}
+static void tick_job(const IopJob *j) { (void)j; tick(); }
+
+/* the chip ticks from the first register access on */
+static void keep_ticking(void) {
+    if (tick_pending) return;
+    tick_pending = 1;
+    next_tick = iop_now() + BATCH * CYCLES_PER_SAMPLE;
+    iop_schedule(next_tick, (IopJob){ IOP_JOB_SPU_TICK, 0, 0, 0, 0 });
+}
+
+static u32 set_hi(u32 address, u32 v) { return ((v & 0xFu) << 16) | (address & 0xFFFFu); }
+static u32 set_lo(u32 address, u32 v) { return (address & 0xF0000u) | (v & 0xFFFFu); }
+
+static u32 read_voice(Core *k, u32 off) {
+    if (off < 0x180u) {
+        const Voice *v = &k->voices[off >> 4];
+        switch (off & 0xFu) {
+        case 0x0: return v->voll;
+        case 0x2: return v->volr;
+        case 0x4: return v->pitch;
+        case 0x6: return v->adsr1;
+        case 0x8: return v->adsr2;
+        case 0xA: return (u32)v->env.level;
+        case 0xC: return (u32)v->vol[0].level;
+        default: return (u32)v->vol[1].level;
+        }
+    }
+    const Voice *v = &k->voices[(off - 0x1C0u) / 12];
+    const u32 nax = (v->block[0] + 1 + (v->position >> 14)) & RAM_MASK;
+    switch ((off - 0x1C0u) % 12) {
+    case 0: return v->ssa >> 16;
+    case 2: return v->ssa & 0xFFFFu;
+    case 4: return v->lsax >> 16;
+    case 6: return v->lsax & 0xFFFFu;
+    case 8: return nax >> 16;
+    default: return nax & 0xFFFFu;
+    }
+}
+
+static void write_voice(Core *k, u32 off, u32 value) {
+    if (off < 0x180u) {
+        Voice *v = &k->voices[off >> 4];
+        switch (off & 0xFu) {
+        case 0x0: v->voll = (u16)value; if (!(value & 0x8000u)) v->vol[0].level = (s16)(value << 1); break;
+        case 0x2: v->volr = (u16)value; if (!(value & 0x8000u)) v->vol[1].level = (s16)(value << 1); break;
+        case 0x4: v->pitch = (u16)value; break;
+        case 0x6: v->adsr1 = (u16)value; break;
+        case 0x8: v->adsr2 = (u16)value; break;
+        case 0xA: v->env.level = (s16)value; break;
+        default: break;
+        }
+        return;
+    }
+    Voice *v = &k->voices[(off - 0x1C0u) / 12];
+    switch ((off - 0x1C0u) % 12) {
+    case 0: v->ssa = set_hi(v->ssa, value); break;
+    case 2: v->ssa = set_lo(v->ssa, value); break;
+    case 4: v->lsax = set_hi(v->lsax, value); v->lsax_written = 1; break;
+    case 6: v->lsax = set_lo(v->lsax, value); v->lsax_written = 1; break;
+    case 8: v->next = set_hi(v->next, value); break;
+    default: v->next = set_lo(v->next, value); break;
+    }
+}
+
+/* a key on takes effect at once (ENDX/ENVX/NAX start over), as the original does by default */
+static void key(Core *k, u32 mask, int on) {
+    for (int i = 0; i < 24; ++i) {
+        if (!(mask & (1u << i))) continue;
+        Voice *v = &k->voices[i];
+        if (on) {
+            v->key_on = 1; key_on(v); stats.key_ons++;
+            static int trace = -1;
+            if (trace < 0) trace = getenv("PS2_SPU2_TRACE") != NULL;
+            if (trace) {
+                const Routing r = routing(k);
+                LOG("[spu2] key on core %d voice %d ssa %05x pitch %04x adsr %04x %04x vol %04x %04x | attr %04x mvol %04x %04x dry %06x %06x",
+                    (int)(k - cores), i, v->ssa, v->pitch, v->adsr1, v->adsr2, v->voll, v->volr, k->attr, k->mvol[0], k->mvol[1], r.dry[0], r.dry[1]);
+            }
+        }
+        else {
+            if (v->key_on) v->key_on = 0;
+            else if (v->phase != P_OFF) v->phase = P_RELEASE;
+            stats.key_offs++;
+        }
+    }
+}
+
+static u32 read_core(int core, u32 off) {
+    Core *k = &cores[core];
+    if (off < 0x180u || (off >= 0x1C0u && off < 0x2E0u)) return read_voice(k, off);
+    switch (off) {
+    case 0x19A: return k->attr;
+    case 0x19C: return k->irqa >> 16;
+    case 0x19E: return k->irqa & 0xFFFFu;
+    case 0x1A8: return k->tsa >> 16;
+    case 0x1AA: return k->tsa & 0xFFFFu;
+    case 0x1B0: return k->admas;
+    case 0x340: case 0x342: {
+        u32 endx = 0;
+        for (int i = 0; i < 24; ++i) if (k->voices[i].end) endx |= 1u << i;
+        return off == 0x340 ? endx & 0xFFFFu : endx >> 16;
+    }
+    case 0x344:
+        /* right after the core is enabled the ready bit stays clear for a few reads */
+        if (k->statx_settling) { --k->statx_settling; return 0; }
+        return 0x80u;
+    default: return k->regs[off >> 1];
+    }
+}
+
+static void write_core(int core, u32 off, u32 value) {
+    Core *k = &cores[core];
+    if (off < 0x180u || (off >= 0x1C0u && off < 0x2E0u)) { write_voice(k, off, value); return; }
+    k->regs[off >> 1] = (u16)value;
+    switch (off) {
+    case 0x19A:
+        if ((value & 0x8000u) && !(k->attr & 0x8000u)) k->statx_settling = 16;
+        k->attr = (u16)value;
+        if (!(value & 0x40u)) k->irq = 0;
+        break;
+    case 0x19C: k->irqa = set_hi(k->irqa, value); break;
+    case 0x19E: k->irqa = set_lo(k->irqa, value); break;
+    case 0x1A0: key(k, value, 1); break;
+    case 0x1A2: key(k, value << 16, 1); break;
+    case 0x1A4: key(k, value, 0); break;
+    case 0x1A6: key(k, value << 16, 0); break;
+    case 0x1A8: k->tsa = set_hi(k->tsa, value); break;
+    case 0x1AA: k->tsa = set_lo(k->tsa, value); break;
+    case 0x1AC:
+        check_irq(k->tsa, 1);
+        ram[k->tsa] = (u16)value;
+        k->tsa = (k->tsa + 1) & RAM_MASK;
+        stats.upload_bytes += 2;
+        break;
+    case 0x1B0:
+        k->admas = (u16)value;
+        if (!value) k->input_count = k->input_read = 0;
+        break;
+    case 0x340: for (int i = 0; i < 16; ++i) k->voices[i].end = 0; break;
+    case 0x342: for (int i = 16; i < 24; ++i) k->voices[i].end = 0; break;
+    default: break;
+    }
+}
+
+static u16 *master_reg(int core, u32 off) {
+    Core *k = &cores[core];
+    switch (off) {
+    case 0x0: return &k->mvol[0];
+    case 0x2: return &k->mvol[1];
+    case 0x4: return &k->evol[0];
+    case 0x6: return &k->evol[1];
+    case 0x8: return &k->avol[0];
+    case 0xA: return &k->avol[1];
+    case 0xC: return &k->bvol[0];
+    case 0xE: return &k->bvol[1];
+    case 0x10: case 0x12: case 0x14: case 0x16: case 0x18: case 0x1A: case 0x1C: case 0x1E: case 0x20: case 0x22: case 0x24: case 0x26:
+        return &k->regs[(0x3E0 >> 1) + (off - 0x10) / 2];
+    default: return NULL;
+    }
+}
+
+static u32 read_global(u32 off) {
+    switch (off) {
+    case 0x7C0: return spdif_out;
+    case 0x7C2: return (cores[0].irq ? 4u : 0u) | (cores[1].irq ? 8u : 0u);
+    case 0x7C6: return spdif_mode;
+    case 0x7C8: return spdif_media;
+    default: return 0;
+    }
+}
+static void write_global(u32 off, u32 value) {
+    switch (off) {
+    case 0x7C0: spdif_out = (u16)value; break;
+    case 0x7C6: spdif_mode = (u16)value; break;
+    case 0x7C8: spdif_media = (u16)value; break;
+    default: break;
+    }
+}
+
+/* -------------------------------------------------------------------------------- interface */
+void spu2_reset(void) {
+    iop_register_job(IOP_JOB_SPU_TICK, tick_job);
+    if (!ram) ram = calloc(RAM_WORDS, sizeof(u16));
+    memset(ram, 0, RAM_WORDS * sizeof(u16));
+    memset(cores, 0, sizeof cores);
+    for (int c = 0; c < 2; c++) {
+        Core *k = &cores[c];
+        k->irqa = 0x800u;
+        k->mvol[0] = k->mvol[1] = 0x3FFF;
+        k->bvol[0] = k->bvol[1] = 0x7FFF;
+        k->avol[0] = k->avol[1] = 0x7FFF;
+    }
+    spdif_out = spdif_mode = spdif_media = 0;
+    next_tick = 0;
+    tick_pending = 0;
+    memset(&stats, 0, sizeof stats);
+    const char *path = getenv("PS2_SPU2_WAV");
+    if (path && *path && !wav) {
+        wav = fopen(path, "wb");
+        wav_frames = wav_synced = 0;
+        if (wav) { wav_header(); atexit(spu2_close); LOG("[spu2] writing the sound to %s", path); }
+        else LOG("[spu2] can't write %s", path);
+    }
+}
+
+u16 *spu2_ram(void) { return ram; }
+
+u32 spu2_read(u32 a, unsigned size) {
+    keep_ticking();
+    const u32 off = a & 0x7FEu;
+    u32 value = 0;
+    if (off < 0x760u) value = read_core((off & 0x400u) ? 1 : 0, off & 0x3FEu);
+    else if (off < 0x7B0u) { const u16 *reg = master_reg((int)((off - 0x760u) / 0x28), (off - 0x760u) % 0x28); if (reg) value = *reg; }
+    else value = read_global(off);
+    if (size == 4) value |= spu2_read(a + 2, 2) << 16;
+    return value;
+}
+
+void spu2_write(u32 a, u32 v, unsigned size) {
+    keep_ticking();
+    if (size == 4) { spu2_write(a, v & 0xFFFFu, 2); spu2_write(a + 2, v >> 16, 2); return; }
+    const u32 off = a & 0x7FEu;
+    v &= 0xFFFFu;
+    if (off < 0x760u) write_core((off & 0x400u) ? 1 : 0, off & 0x3FEu, v);
+    else if (off < 0x7B0u) { u16 *reg = master_reg((int)((off - 0x760u) / 0x28), (off - 0x760u) % 0x28); if (reg) *reg = (u16)v; }
+    else write_global(off, v);
+}
+
+/* a stream starts into an empty input buffer at the next half boundary of the ring, with silence before it */
+static void align_input(Core *k) {
+    const u32 pos = (u32)(next_tick / (BATCH * CYCLES_PER_SAMPLE) % (RING_WORDS / BATCH) * BATCH);
+    const u32 silence = INPUT_FRAMES / 2 - pos % (INPUT_FRAMES / 2);
+    k->input_read = pos;
+    for (u32 i = 0; i < silence; ++i) k->input[(pos + i) % INPUT_FRAMES][0] = k->input[(pos + i) % INPUT_FRAMES][1] = 0;
+    k->input_count = silence;
+}
+
+void spu2_dma(int core, u32 madr, u32 words, int to_spu, int channel) {
+    keep_ticking();
+    Core *k = &cores[core];
+    if (to_spu && (k->admas & (1u << core))) {
+        if (!k->input_count && !k->t_count) align_input(k);
+        if (k->t_count < 64) {
+            k->transfers[(k->t_head + k->t_count) % 64] = (Transfer){ madr, words * 4, channel };
+            k->t_count++;
+        }
+        feed_input(core);
+        return;
+    }
+    const u32 halfwords = words * 2;
+    if (to_spu) check_irq(k->tsa, halfwords);
+    for (u32 i = 0; i < halfwords; ++i) {
+        u16 *spu = &ram[(k->tsa + i) & RAM_MASK];
+        u8 *iop = iop_ram_ptr(madr + i * 2);
+        if (to_spu) memcpy(spu, iop, 2); else memcpy(iop, spu, 2);
+    }
+    k->tsa = (k->tsa + halfwords) & RAM_MASK;
+    if (to_spu) stats.upload_bytes += words * 4;
+    if (channel >= 0) iop_schedule(iop_now() + 64 + words / 4, (IopJob){ IOP_JOB_DMA_DONE, (u32)channel, 0, 0, 0 });
+}
+
+void spu2_dma_stop(int core) { cores[core].t_count = 0; }

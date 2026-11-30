@@ -1,0 +1,10 @@
+work/
+.venv/
+__pycache__/
+*.pyc
+third_party/sdl3/
+build/
+gen/
+*.iso
+*.elf
+psp/third_party/

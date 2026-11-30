@@ -1,0 +1,406 @@
+/* PS1 layer: unit checks of the hardware model (make -f ps1/tests/ps1.mk hw-check). Our own code.
+   DMA6 cases are ps1-tests' dma/otc-test assertions (MIT, Copyright (c) 2020 Jakub Czekanski) written against the
+   registers directly; the rest are worked out from psx-spx's register descriptions. */
+#include <math.h>
+#include "gpu.h"
+
+static int fails, checks;
+#define CHECK(cond, ...) do { checks++; if (!(cond)) { fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+static void adv(s64 n) {                 /* time passes in small steps, events run as the CPU's safe points would */
+    while (n > 0) {
+        const s64 k = n < 64 ? n : 64;
+        ps1_cpu.cycles += k;
+        n -= k;
+        if (ps1_cpu.cycles >= ps1_cpu.next_event) ps1_event(&ps1_cpu);
+    }
+}
+static u32 rd(u32 a) { return ps1_read32(a); }
+static void wr(u32 a, u32 v) { ps1_write32(a, v); }
+static u32 ram(u32 a) { return RD32(a); }
+
+#define CH6 0x1f8010e0u
+static void otc(u32 addr, u32 n, u32 chcr) {
+    wr(CH6, addr); wr(CH6 + 4, n); wr(CH6 + 8, chcr);
+}
+static void fill4(u32 a) { for (u32 i = 0; i < 4; i++) WR32(a + 4 * i, 0x11111111u * (i + 1)); }
+
+static void dma_checks(void) {
+    const u32 b = 0x80100000u;
+    const u32 OTC = 0x11000002u;                       /* start + trigger, backward step */
+    wr(0x1f8010f0, 0x0fedcba9u | 0x08000000u);         /* DPCR: every channel on */
+    fill4(b); otc(b + 12, 4, OTC);
+    CHECK(ram(b + 12) == ((b + 8) & 0xffffff) && ram(b + 8) == ((b + 4) & 0xffffff) && ram(b + 4) == (b & 0xffffff) && ram(b) == 0xffffff,
+          "OTC standard: %08x %08x %08x %08x", ram(b), ram(b + 4), ram(b + 8), ram(b + 12));
+    /* size 0 = 0x10000 words */
+    const u32 big = 0x80120000u;
+    otc(big + 4 * 0xffff, 0, OTC);
+    CHECK(ram(big + 4 * 0xffff) == ((big + 4 * 0xfffe) & 0xffffff) && ram(big) == 0xffffff, "OTC size 0 is 0x10000 words");
+    fill4(b); otc(b, 1, 0x01000002u);
+    CHECK(ram(b) == 0x11111111u, "OTC without the trigger bit doesn't start");
+    fill4(b); otc(b, 1, 0x10000002u);
+    CHECK(ram(b) == 0x11111111u, "OTC without the start bit doesn't start");
+    fill4(b); otc(b + 12, 4, OTC | 1);
+    CHECK(ram(b) == 0xffffff && ram(b + 12) == ((b + 8) & 0xffffff), "OTC ignores 'from RAM'");
+    fill4(b); otc(b + 12, 4, OTC & ~2u);
+    CHECK(ram(b) == 0xffffff, "OTC ignores 'forward'");
+    for (u32 sync = 1; sync < 4; sync++) { fill4(b); otc(b + 12, 4, OTC | (sync << 9)); CHECK(ram(b) == 0xffffff, "OTC sync mode %u", sync); }
+    wr(CH6 + 8, 0x70770703u);
+    CHECK(rd(CH6 + 8) == 0x50000002u, "OTC CHCR writable bits: %08x", rd(CH6 + 8));
+    wr(CH6 + 8, 0);
+    CHECK(rd(CH6 + 8) == 2, "OTC CHCR bit 1 reads 1: %08x", rd(CH6 + 8));
+    wr(CH6 + 8, 0x8e88f8fcu);
+    CHECK(rd(CH6 + 8) == 2, "OTC CHCR unused bits read 0: %08x", rd(CH6 + 8));
+    otc(0x80140000u + 4 * 0x7fff, 0x8000, OTC);
+    CHECK(rd(CH6 + 8) == 2, "OTC CHCR after a transfer: %08x", rd(CH6 + 8));
+    wr(0x1f8010f0, rd(0x1f8010f0) & ~0x08000000u);
+    fill4(b); otc(b + 12, 4, OTC);
+    CHECK(ram(b + 12) == 0x44444444u && ram(b) == 0x11111111u, "OTC with its DPCR enable off doesn't run");
+    wr(0x1f8010f0, rd(0x1f8010f0) | 0x08000000u);
+    CHECK(ram(b) == 0xffffff, "... and runs once enabled");
+    /* DICR: channel 6 enabled + master -> flag, bit 31, IRQ3; writing 1 clears the flag */
+    irq_stat = 0;
+    wr(0x1f8010f4, 0x00c00000u);
+    otc(b + 12, 4, OTC);
+    CHECK((rd(0x1f8010f4) & 0xc0000000u) == 0xc0000000u, "DICR flag 6 and bit 31 after the transfer: %08x", rd(0x1f8010f4));
+    CHECK(irq_stat & (1u << IRQ_DMA), "IRQ3 raised");
+    wr(0x1f8010f4, 0x40c00000u);
+    CHECK(!(rd(0x1f8010f4) & 0xc0000000u), "DICR flag cleared by writing 1: %08x", rd(0x1f8010f4));
+    wr(0x1f8010f4, 0);
+}
+
+static void timer_checks(void) {
+    /* timer 0, system clock, target 1000, reset at target, IRQ at target, repeat */
+    irq_stat = 0;
+    wr(0x1f801104, 0x0058);
+    wr(0x1f801108, 1000);
+    wr(0x1f801100, 0);
+    adv(500);
+    CHECK(rd(0x1f801100) == 500, "timer 0 after 500 cycles: %u", rd(0x1f801100));
+    adv(600);
+    CHECK(rd(0x1f801100) == 99, "timer 0 wraps at target+1: %u (want 99)", rd(0x1f801100));
+    CHECK(irq_stat & (1u << IRQ_T0), "timer 0 IRQ at target");
+    u32 m = rd(0x1f801104);
+    CHECK(m & 0x800, "mode: reached target bit");
+    m = rd(0x1f801104);
+    CHECK(!(m & 0x800), "mode read cleared it");
+    irq_stat = 0;
+    adv(1001 * 3);
+    CHECK(irq_stat & (1u << IRQ_T0), "repeat IRQ");
+    /* one-shot: IRQ once until the mode is written */
+    wr(0x1f801104, 0x0018);
+    wr(0x1f801108, 100);
+    irq_stat = 0; adv(150);
+    CHECK(irq_stat & (1u << IRQ_T0), "one-shot first IRQ");
+    irq_stat = 0; adv(300);
+    CHECK(!(irq_stat & (1u << IRQ_T0)), "one-shot: no second IRQ");
+    /* free run to 0xffff */
+    wr(0x1f801104, 0x0020);
+    irq_stat = 0; adv(65536 + 10);
+    CHECK(irq_stat & (1u << IRQ_T0), "IRQ at 0xffff");
+    CHECK(rd(0x1f801100) == 10, "wrapped at 0x10000: %u", rd(0x1f801100));
+    wr(0x1f801104, 0);
+    /* timer 2: system clock / 8 */
+    wr(0x1f801124, 0x0200);
+    adv(8000);
+    CHECK(rd(0x1f801120) == 1000, "timer 2 / 8: %u after 8000 cycles", rd(0x1f801120));
+    /* timer 2 sync mode 0 (stop) */
+    wr(0x1f801124, 0x0001);
+    adv(5000);
+    CHECK(rd(0x1f801120) == 0, "timer 2 sync 0 stops: %u", rd(0x1f801120));
+    /* timer 1: hblank: one field = 263 lines (ps1-tests timers/psx.log: 263 per frame) */
+    wr(0x1f801114, 0x0100);
+    const s64 t0 = ps1_cpu.cycles;
+    adv((s64)(PS1_LINE_CYCLES * PS1_LINES));
+    const u32 h = rd(0x1f801110);
+    CHECK(h >= 262 && h <= 264, "timer 1 hblanks per field: %u (%lld cycles)", h, (long long)(ps1_cpu.cycles - t0));
+    /* timer 0 dot clock at 320 wide: ps1-tests' psx.log has 983 for a 5000-cycle delay -> 5.08 cycles per dot */
+    gpu_gp1(0x08000001u);
+    wr(0x1f801104, 0x0100);
+    adv(5000);
+    const u32 d = rd(0x1f801100);
+    CHECK(d >= 975 && d <= 995, "timer 0 dot clock (320 wide): %u dots in 5000 cycles", d);
+    wr(0x1f801104, 0);
+    wr(0x1f801114, 0);
+    wr(0x1f801124, 0);
+}
+
+static void irq_checks(void) {
+    irq_stat = 0;
+    const int f = ps1_frames;
+    adv((s64)(PS1_LINE_CYCLES * PS1_LINES) + 10);
+    CHECK(ps1_frames == f + 1, "one field: %d -> %d", f, ps1_frames);
+    CHECK(irq_stat & 1, "VBLANK in I_STAT");
+    wr(0x1f801070, ~1u);
+    CHECK(!(irq_stat & 1), "I_STAT acknowledge by writing 0");
+    const u32 s0 = gpu_read(0x1f801814);
+    adv((s64)(PS1_LINE_CYCLES * PS1_LINES));
+    CHECK(((gpu_read(0x1f801814) ^ s0) >> 31) == 1, "GPUSTAT bit 31 alternates each field");
+    wr(0x1f801074, 0xffffffffu);
+    CHECK(rd(0x1f801074) == 0x7ff, "I_MASK 11 bits: %03x", rd(0x1f801074));
+    wr(0x1f801074, 0);
+}
+
+static void gpu_checks(void) {
+    /* CPU -> VRAM: 2x2 at (10, 20) */
+    gpu_gp0(0xa0000000u); gpu_gp0((20u << 16) | 10); gpu_gp0((2u << 16) | 2);
+    gpu_gp0(0x22221111u); gpu_gp0(0x44443333u);
+    CHECK(gpu_vram[20 * 1024 + 10] == 0x1111 && gpu_vram[21 * 1024 + 11] == 0x4444, "CPU->VRAM lands in VRAM");
+    /* a command right after the upload parses: fill (0x02) 16x1 at (0,0) */
+    gpu_gp0(0x02ffffffu); gpu_gp0(0); gpu_gp0((1u << 16) | 16);
+    CHECK(gpu_vram[0] == 0x7fff && gpu_vram[15] == 0x7fff, "fill after an upload: %04x", gpu_vram[0]);
+    /* VRAM -> CPU reads back */
+    gpu_gp0(0xc0000000u); gpu_gp0((20u << 16) | 10); gpu_gp0((2u << 16) | 2);
+    const u32 r0 = gpu_read(0x1f801810), r1 = gpu_read(0x1f801810);
+    CHECK(r0 == 0x22221111u && r1 == 0x44443333u, "VRAM->CPU: %08x %08x", r0, r1);
+    /* a polyline ends at its terminator, then a 1-word command is a command again */
+    gpu_gp0(0x48ffffffu); gpu_gp0(0); gpu_gp0(0x00100010u); gpu_gp0(0x00200020u); gpu_gp0(0x55555555u);
+    gpu_gp0(0xe6000001u);
+    CHECK(gpu_read(0x1f801814) & 0x800, "polyline terminator then GP0(E6) mask bit -> GPUSTAT bit 11");
+    gpu_gp0(0xe6000000u);
+    gpu_gp1(0x10000007u);
+    CHECK(gpu_read(0x1f801810) == 2, "GP1(10h) version query");
+}
+
+/* ---------------------------------------------------------------- Stage 3: drawing, by psx-spx's rules */
+#define VR(x, y) gpu_vram[(y) * 1024 + (x)]
+static void g0(u32 w) { gpu_gp0(w); }
+static void draw_reset(void) {
+    gpu_gp1(0); g0(0xe3000000u); g0(0xe4000000u | (511u << 10) | 1023u); g0(0xe5000000u);
+    memset(gpu_vram, 0, sizeof gpu_vram);
+}
+static int count_set(int x0, int y0, int x1, int y1) {
+    int n = 0;
+    for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++) n += VR(x, y) != 0;
+    return n;
+}
+
+static void draw_checks(void) {
+    draw_reset();
+    /* flat triangle (0,0) (4,0) (0,4): top-left rule, spans [left, right): 4+3+2+1 pixels */
+    g0(0x20ffffffu); g0(0); g0(4); g0(4u << 16);
+    CHECK(count_set(0, 0, 8, 8) == 10 && VR(3, 0) && !VR(3, 1) && !VR(0, 4), "flat triangle covers 10 pixels: %d", count_set(0, 0, 8, 8));
+    CHECK(VR(0, 0) == 0x7fff, "flat white -> 7fff: %04x", VR(0, 0));
+    /* a quad is two triangles: 4x4 square from (10,10) covers 16 pixels */
+    g0(0x28000080u); g0(10 | 10u << 16); g0(14 | 10u << 16); g0(10 | 14u << 16); g0(14 | 14u << 16);
+    CHECK(count_set(8, 8, 20, 20) == 16 && VR(10, 10) == 0x0010, "4x4 quad: %d pixels, %04x", count_set(8, 8, 20, 20), VR(10, 10));
+    /* semi-transparency on a rectangle: background r=16, front 64 (r 8): modes 0-3 -> 12, 24, 8, 18 */
+    static const int want[4] = { 12, 24, 8, 18 };
+    for (int m = 0; m < 4; m++) {
+        VR(100 + m, 0) = 16;
+        g0(0xe1000000u | (u32)m << 5);
+        g0(0x62000040u); g0(100u + (u32)m); g0(1 | 1u << 16);
+        CHECK((VR(100 + m, 0) & 31) == want[m], "semi-transparency mode %d: %d (want %d)", m, VR(100 + m, 0) & 31, want[m]);
+    }
+    g0(0xe1000000u);
+    /* mask: check bit set -> a pixel with bit 15 stays; set bit -> written pixels get bit 15 */
+    VR(200, 0) = 0x8001;
+    g0(0xe6000002u); g0(0x60ffffffu); g0(200); g0(2 | 1u << 16);
+    CHECK(VR(200, 0) == 0x8001 && VR(201, 0) == 0x7fff, "mask check: %04x %04x", VR(200, 0), VR(201, 0));
+    g0(0xe6000001u); g0(0x60ffffffu); g0(202); g0(1 | 1u << 16);
+    CHECK(VR(202, 0) == 0xffff, "set-mask bit: %04x", VR(202, 0));
+    g0(0xe6000000u);
+    /* 4-bit texture through a CLUT: page x 64, texel u=1 is index 3 -> CLUT (0,500)[3] */
+    VR(64, 0) = 0x0030; VR(3, 500) = 0x7c00;
+    g0(0xe1000001u);                                      /* tp x 64, 4-bit */
+    g0(0x65000000u); g0(300); g0(1 | (500u << 6) << 16); g0(1 | 1u << 16);
+    CHECK(VR(300, 0) == 0x7c00, "4-bit CLUT texel: %04x", VR(300, 0));
+    /* 8-bit: u=1 is the high byte of the first halfword */
+    VR(64, 1) = 0x0500; VR(5, 501) = 0x03e0;
+    g0(0xe1000081u);
+    g0(0x65000000u); g0(301); g0(1 | 1u << 8 | (501u << 6) << 16); g0(1 | 1u << 16);
+    CHECK(VR(301, 0) == 0x03e0, "8-bit CLUT texel: %04x", VR(301, 0));
+    /* texel 0 is transparent */
+    VR(302, 0) = 0x1234; VR(65, 2) = 0;
+    g0(0xe1000101u); g0(0x65000000u); g0(302); g0(1 | 2u << 8); g0(1 | 1u << 16);
+    CHECK(VR(302, 0) == 0x1234, "texel 0 isn't drawn: %04x", VR(302, 0));
+    /* modulation of a 15-bit texel r=16: colour 0x80 -> 16, 0x40 -> 8, 0xff -> 31 */
+    VR(64, 3) = 16;
+    static const u32 col[3] = { 0x80, 0x40, 0xff };
+    static const int mod[3] = { 16, 8, 31 };
+    for (int i = 0; i < 3; i++) {
+        g0(0x64000000u | col[i]); g0(310u + (u32)i); g0(0 | 3u << 8); g0(1 | 1u << 16);
+        CHECK((VR(310 + i, 0) & 31) == mod[i], "modulation by %02x: %d (want %d)", col[i], VR(310 + i, 0) & 31, mod[i]);
+    }
+    /* texture window: mask 1, offset 1 -> u 3 reads texel 11 */
+    VR(64 + 11, 4) = 0x0011;
+    g0(0xe2000000u | 1u | 1u << 10);
+    g0(0x65000000u); g0(320); g0(3 | 4u << 8); g0(1 | 1u << 16);
+    CHECK(VR(320, 0) == 0x0011, "texture window: %04x", VR(320, 0));
+    g0(0xe2000000u);
+    /* rectangle x-flip (E1 bit 12): from u0 + 1 down (ps1-tests texture-flip's console picture) */
+    VR(64 + 6, 5) = 0x0006; VR(64 + 5, 5) = 0x0005;
+    g0(0xe1001101u);
+    g0(0x65000000u); g0(330); g0(5 | 5u << 8); g0(2 | 1u << 16);
+    CHECK(VR(330, 0) == 6 && VR(331, 0) == 5, "x-flip: %04x %04x", VR(330, 0), VR(331, 0));
+    g0(0xe1000000u);
+    /* dithering on a shaded triangle of colour 0x80: (0,0) gets -4 -> 15, (1,0) +0 -> 16 */
+    g0(0xe1000200u);
+    g0(0x30808080u); g0(0 | 20u << 16); g0(0x808080u); g0(8 | 20u << 16); g0(0x808080u); g0(0 | 28u << 16);
+    CHECK((VR(0, 20) & 31) == 15 && (VR(1, 20) & 31) == 16, "dither: %d %d", VR(0, 20) & 31, VR(1, 20) & 31);
+    g0(0xe1000000u);
+    /* gouraud red 0 -> 255 along x (vertices 0 and 255): the plane at x = 128 is about 128 */
+    g0(0x30000000u); g0(0 | 40u << 16); g0(0x0000ffu); g0(255 | 40u << 16); g0(0x000000u); g0(0 | 44u << 16);
+    CHECK(abs((VR(128, 40) & 31) - 16) <= 1, "gouraud midpoint: %d", VR(128, 40) & 31);
+    /* drawing offset and area */
+    g0(0xe5000000u | 10u); g0(0x60ffffffu); g0(0 | 50u << 16); g0(1 | 1u << 16);
+    CHECK(VR(10, 50) == 0x7fff && !VR(0, 50), "drawing offset 10");
+    g0(0xe5000000u);
+    g0(0xe3000000u | 5u | 60u << 10); g0(0xe4000000u | 7u | 61u << 10);
+    g0(0x60ffffffu); g0(0 | 58u << 16); g0(20 | 10u << 16);
+    CHECK(count_set(0, 55, 30, 70) == 6, "drawing area 5..7 x 60..61: %d pixels", count_set(0, 55, 30, 70));
+    g0(0xe3000000u); g0(0xe4000000u | (511u << 10) | 1023u);
+    /* lines: a flat line (0,80)-(3,80) has 4 points; a polyline of 3 points 2 segments */
+    g0(0x40ffffffu); g0(80u << 16); g0(3 | 80u << 16);
+    CHECK(count_set(0, 80, 10, 81) == 4, "line of 4 points: %d", count_set(0, 80, 10, 81));
+    g0(0x48ffffffu); g0(82u << 16); g0(4 | 82u << 16); g0(4 | 86u << 16); g0(0x55555555u);
+    CHECK(count_set(0, 82, 10, 87) == 9, "polyline (0,82)-(4,82)-(4,86): %d", count_set(0, 82, 10, 87));
+    /* fill: x rounded down to 16, width up to 16 */
+    g0(0x020000ffu); g0(0x13 | 90u << 16); g0(1 | 1u << 16);
+    CHECK(VR(0x10, 90) == 0x001f && VR(0x1f, 90) == 0x001f && !VR(0x20, 90), "fill alignment");
+    /* E1 / GP1(09) texture-disable rules (ps1-tests gp0-e1) */
+    gpu_gp1(0x09000000u); g0(0xe1000fffu);
+    CHECK((gpu_read(0x1f801814) & 0x87ff) == 0x07ff, "E1 ones without texture disable: %04x", gpu_read(0x1f801814) & 0x87ff);
+    gpu_gp1(0x09000001u); g0(0xe1000fffu);
+    CHECK((gpu_read(0x1f801814) & 0x87ff) == 0x87ff, "E1 ones with texture disable allowed");
+    gpu_gp1(0x09000000u); g0(0xe1000000u);
+    /* display: 320x240 15-bit from (0, 0) after the usual GP1 setup */
+    gpu_gp1(0x08000001u); gpu_gp1(0x06000000u | 0x260u | 0xc60u << 12); gpu_gp1(0x07000000u | 0x10u | 0x100u << 10); gpu_gp1(0x05000000u); gpu_gp1(0x03000000u);
+    GpuDisplay d; gpu_display(&d);
+    CHECK(d.w == 320 && d.h == 240 && d.enabled && !d.depth24, "display %dx%d en %d 24 %d", d.w, d.h, d.enabled, d.depth24);
+}
+
+/* ---------------------------------------------------------------- Stage 3: SIO0 controller and card protocol */
+void sio_pad_set(int port, int connected, u16 buttons, const u8 sticks[4]);
+void sio_pad_motors(int port, u8 *small, u8 *large);
+static int last_ack;
+static u8 xfer(u8 b) {
+    wr(0x1f801040, b);
+    irq_stat = 0;
+    adv(8 * 0x88 + 500);
+    last_ack = (irq_stat >> 7) & 1;
+    wr(0x1f80104a, 0x1013);                          /* acknowledge, stay selected */
+    return (u8)rd(0x1f801040);
+}
+static int seq(const u8 *tx, u8 *rx, int n) {        /* one command; returns how many bytes were acknowledged */
+    wr(0x1f80104a, 0x1003);                          /* TX on, /JOY1, ACK IRQ on */
+    int acks = 0;
+    for (int i = 0; i < n; i++) { rx[i] = xfer(tx[i]); acks += last_ack; }
+    wr(0x1f80104a, 0);
+    return acks;
+}
+
+static void sio_checks(void) {
+    irq_mask = 0;
+    wr(0x1f80104a, 0x40); wr(0x1f801048, 0x0d); wr(0x1f80104e, 0x88);
+    const u8 st[4] = { 0x10, 0x20, 0x30, 0x40 };
+    sio_pad_set(0, 1, 0x0008, st);                   /* Start held */
+    u8 rx[40];
+    const u8 poll[5] = { 0x01, 0x42, 0, 0, 0 };
+    int a = seq(poll, rx, 5);
+    CHECK(rx[1] == 0x41 && rx[2] == 0x5a && rx[3] == 0xf7 && rx[4] == 0xff && a == 4, "digital poll: %02x %02x %02x %02x, %d acks", rx[1], rx[2], rx[3], rx[4], a);
+    const u8 enter[5] = { 0x01, 0x43, 0, 1, 0 }, mode[9] = { 0x01, 0x44, 0, 1, 3, 0, 0, 0, 0 }, leave[9] = { 0x01, 0x43, 0, 0, 0, 0, 0, 0, 0 };
+    seq(enter, rx, 5);
+    const u8 model[9] = { 0x01, 0x45, 0, 0, 0, 0, 0, 0, 0 };
+    seq(model, rx, 9);
+    CHECK(rx[1] == 0xf3 && rx[3] == 0x01 && rx[4] == 0x02, "config mode, 0x45: %02x %02x %02x", rx[1], rx[3], rx[4]);
+    seq(mode, rx, 9);
+    const u8 map[9] = { 0x01, 0x4d, 0, 0x00, 0x01, 0xff, 0xff, 0xff, 0xff };
+    seq(map, rx, 9);
+    seq(leave, rx, 9);
+    const u8 apoll[9] = { 0x01, 0x42, 0, 0x01, 0x80, 0, 0, 0, 0 };
+    sio_pad_set(0, 1, 0x0008, st);                   /* again: a field passing (video.c's input) sets the pad too */
+    a = seq(apoll, rx, 9);
+    u8 sm, lg; sio_pad_motors(0, &sm, &lg);
+    CHECK(rx[1] == 0x73 && rx[5] == 0x10 && rx[8] == 0x40 && a == 8, "analog poll: ID %02x rx %02x ly %02x, %d acks", rx[1], rx[5], rx[8], a);
+    CHECK(sm == 255 && lg == 0x80, "rumble mapping: small %d large %d", sm, lg);
+    /* port 2: nothing answers */
+    wr(0x1f80104a, 0x3003);
+    const u8 r2 = xfer(0x01);
+    CHECK(r2 == 0xff && !last_ack, "port 2 empty: %02x ack %d", r2, last_ack);
+    wr(0x1f80104a, 0);
+    /* the memory card: id, write a sector, read it back */
+    const char *dir = getenv("HW_CARDS") ? getenv("HW_CARDS") : "work/ps1/check/hw/cards";
+    char path[512]; snprintf(path, sizeof path, "%s/card1.mcd", dir); remove(path);
+    card_set_dir(dir);
+    u8 id_tx[10] = { 0x81, 'S' }, id[10];
+    seq(id_tx, id, 10);
+    CHECK(id[1] == 0x08 && id[2] == 0x5a && id[3] == 0x5d && id[6] == 0x04 && id[9] == 0x80, "card id: flag %02x %02x %02x .. %02x", id[1], id[2], id[3], id[9]);
+    u8 w[138] = { 0x81, 'W', 0, 0, 0x00, 0x40 }, chk = 0x00 ^ 0x40;
+    for (int i = 0; i < 128; i++) { w[6 + i] = (u8)(i * 7); chk ^= w[6 + i]; }
+    w[134] = chk;
+    u8 wr_rx[138];
+    seq(w, wr_rx, 138);
+    CHECK(wr_rx[137] == 0x47, "card write ends 'G': %02x", wr_rx[137]);
+    u8 r[140] = { 0x81, 'R', 0, 0, 0x00, 0x40 }, rr[140];
+    seq(r, rr, 140);
+    int same = 1;
+    for (int i = 0; i < 128; i++) same &= rr[10 + i] == (u8)(i * 7);
+    CHECK(rr[1] == 0x00 && rr[8] == 0x00 && rr[9] == 0x40 && same && rr[138] == chk && rr[139] == 0x47, "card read back: flag %02x sector %02x%02x data %d chk %02x end %02x", rr[1], rr[8], rr[9], same, rr[138], rr[139]);
+    /* the file level */
+    const int b = card_create(0, "BISLPS-02020TEST", 2);
+    u8 data[300], back[300];
+    for (int i = 0; i < 300; i++) data[i] = (u8)(i ^ 0x5a);
+    card_rw(0, b, 8190, data, 300, 1);
+    card_rw(0, b, 8190, back, 300, 0);
+    int it = 1; char nm[21]; u32 sz;
+    const int f = card_dir_next(0, &it, "BISLPS*", nm, &sz);
+    CHECK(b == 1 && !memcmp(data, back, 300) && f == 1 && sz == 16384 && card_find(0, "BISLPS-02020TEST") == 1, "card file: block %d, found %d size %u", b, f, sz);
+    CHECK(card_erase(0, "BISLPS-02020TEST") && card_find(0, "BISLPS-02020TEST") < 0, "card erase");
+}
+
+/* Stage 5: the GTE's widescreen hooks and the precision option's float positions (worked by hand: RT = identity,
+   TR = 0, V0 = (100, 50, 1000), H = 500, OF = (160, 120) in 16.16: SX = 100*500/1000 + 160 = 210, SY = 145) */
+extern s32 ps1_gte_xscale;
+extern void (*ps1_gte_project_hook)(CPU *c, s64 *sx, s64 *sy);
+int gte_precise_xy(u32 word, float *x, float *y, float *z);
+static void shift_hook(CPU *c, s64 *sx, s64 *sy) { (void)c; *sx += 5 << 16; *sy -= 3 << 16; }
+static void gte_hook_checks(void) {
+    CPU *c = &ps1_cpu;
+    for (int r = 0; r < 32; r++) { gte_write_ctrl(c, r, 0); gte_write_data(c, r, 0); }
+    gte_write_ctrl(c, 0, 0x1000); gte_write_ctrl(c, 2, 0x1000); gte_write_ctrl(c, 4, 0x1000);    /* RT = I (4.12) */
+    gte_write_ctrl(c, 24, 160u << 16); gte_write_ctrl(c, 25, 120u << 16); gte_write_ctrl(c, 26, 500);
+    gte_write_data(c, 0, (50u << 16) | 100u); gte_write_data(c, 1, 1000);
+    const u32 rtps = 0x0180001; /* sf = 1, RTPS */
+    gte_command(c, rtps);
+    const u32 plain = gte_read_data(c, 14);
+    CHECK((plain & 0xffff) == 210 && (plain >> 16) == 145, "RTPS: SXY2 %08x, want x 210 y 145", plain);
+    ps1_gte_xscale = 0xc000;                                       /* 3/4: 16:9 on a 4:3 picture */
+    gte_command(c, rtps);
+    const u32 wide = gte_read_data(c, 14);
+    CHECK((wide & 0xffff) == 197 && (wide >> 16) == 145, "RTPS with X scale 3/4: SXY2 %08x, want x 197 (160 + 37.5) y 145", wide);
+    ps1_gte_xscale = 0x10000;
+    ps1_gte_project_hook = shift_hook;
+    gte_command(c, rtps);
+    const u32 hooked = gte_read_data(c, 14);
+    CHECK((hooked & 0xffff) == 215 && (hooked >> 16) == 142, "RTPS with the projection hook: SXY2 %08x, want 215, 142", hooked);
+    ps1_gte_project_hook = 0;
+    /* precision: V0 x 101 gives 210.5 (stored 210) with the half kept */
+    ps1_precision = 1;
+    gte_write_data(c, 0, (50u << 16) | 101u);
+    gte_command(c, rtps);
+    const u32 w = gte_read_data(c, 14);
+    float fx = 0, fy = 0, fz = 0;
+    const int hit = gte_precise_xy(w, &fx, &fy, &fz);
+    CHECK(hit && (w & 0xffff) == 210 && fabsf(fx - 210.5f) < 0.01f && fabsf(fy - 145.0f) < 0.01f && fz == 1000.0f,
+          "precision: word %08x hit %d x %.3f y %.3f z %.0f, want 210.5, 145, 1000", w, hit, fx, fy, fz);
+    CHECK(!gte_precise_xy(w ^ 1, &fx, &fy, &fz), "precision: another word has no float position");
+    ps1_precision = 0;
+}
+
+int main(void) {
+    memset(&ps1_cpu, 0, sizeof ps1_cpu);
+    ps1_cpu.next_event = INT64_MAX;
+    timers_reset();
+    sched_at(EV_VBLANK, (s64)(PS1_LINE_CYCLES * PS1_LINES));
+    if (setjmp(ps1_exit_jmp)) { printf("FAIL: the run stopped\n"); return 1; }
+    dma_checks();
+    timer_checks();
+    irq_checks();
+    gpu_checks();
+    draw_checks();
+    sio_checks();
+    gte_hook_checks();
+    printf("ps1 hw check: %d checks, %d failed\n", checks, fails);
+    return fails != 0;
+}
