@@ -1,5 +1,8 @@
 # AntStation Toolkit (was ps2box)
 
+> **Parked: not maintained right now.** Contributions are welcome, but there is no support. PlayStation work
+> (PS1, PS2, PSP and the Python 2 arcade layer) is paused; this is starter work for anyone who wants to build on it.
+
 Shared toolkit for the PS2 ports, PSP to follow (see ANTSTATION.md; sibling of AntBox and AntiStatic):
 a static recompiler for the Emotion Engine plus an HLE runtime (kernel, SIF/IOP, DMA, hardware),
 on which each game builds. Started 2026-11-18 from Tokyo Xtreme Racer Zero's translator and
