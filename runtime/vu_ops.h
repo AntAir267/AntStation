@@ -492,6 +492,15 @@ static __attribute__((noinline)) int lower(Run *r, u32 w, u32 *to) {
 
 
 /* one instruction pair, as the interpreter runs it; returns 1 when the program ends */
+/* vf_use per micro-memory pair, cached: a pair's register usage changes only when its instruction
+   words do (MPG), so the key is the words themselves [profile 2026-11-30: vf_use was 5.7% of F&F's
+   race]. One cache per VU per translation unit. */
+static inline const VfUse *vf_use_cached(int n, u32 pc, u32 lo, u32 hi) {
+    static VfUse cache[2][2048]; static u64 key[2][2048]; static u8 ok[2][2048];
+    u32 i = (pc >> 3) & 2047; u64 k = (u64)hi << 32 | lo; n &= 1;
+    if (!ok[n][i] || key[n][i] != k) { vf_use(&cache[n][i], lo, hi); key[n][i] = k; ok[n][i] = 1; }
+    return &cache[n][i];
+}
 #ifdef VU_TRACE
 /* tests/vu_prog_check --state: one line per pair, the same for translated and interpreted runs */
 void vu_trace_line(const Run *r, u32 pc, u32 lo, u32 hi);
@@ -502,9 +511,9 @@ static inline __attribute__((always_inline)) int vu_pair(Run *r, u32 lo, u32 hi,
     vu_trace_line(r, *pc, lo, hi);
 #endif
     r->pc = *pc;
-    VfUse use; vf_use(&use, lo, hi);
-    r->t = vu_issue(r, &use, r->t + 1);
-    vu_retire(r, &use);
+    const VfUse *use = vf_use_cached(v->n, *pc, lo, hi);
+    r->t = vu_issue(r, use, r->t + 1);
+    vu_retire(r, use);
     q_tick(r);
     u32 clip_before = r->cur_clip;
     Upper u;

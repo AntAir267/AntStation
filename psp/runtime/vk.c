@@ -7,9 +7,10 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <vulkan/vulkan.h>
+#include "ant_vk.h"
+#include "ant_util.h"
 #include <stdlib.h>
 #include <math.h>
-#include <sys/stat.h>
 #include "ge_vert.h"
 #include "ge_frag.h"
 
@@ -21,17 +22,11 @@ static const u32 STREAM_V = 48 << 20, STREAM_I = 16 << 20, STREAM_U = 16 << 20, 
 static int g_headless, g_native; static float g_scale = 2;
 static inline int SC(int v) { return (int)lroundf(v * g_scale); }      /* PSP pixels to ours: the scale needn't be whole, to match the screen */
 static SDL_Window *win;
-static VkInstance inst;
 static VkPhysicalDevice phys;
 static VkDevice dev;
 static VkQueue queue;
 static u32 qfam;
-static VkSurfaceKHR surface;
-static VkSwapchainKHR swap;
-static VkImage swap_img[8];
-static VkSemaphore swap_done[8];     /* one per image: presentation holds it until that image returns */
-static u32 swap_n, swap_w, swap_h;
-static VkFormat swap_fmt;
+static u32 swap_w, swap_h;           /* the swapchain's size (AntTools' ant_vk.c makes it; 0 headless) */
 static VkPipelineLayout pl;
 static VkDescriptorSetLayout dsl;
 static VkShaderModule sm_v, sm_f;
@@ -458,84 +453,15 @@ static void flush_frame_if_full(u32 vb, u32 ib, u32 ub) {
     submit_frame(VK_NULL_HANDLE, VK_NULL_HANDLE);
     frame_begin();
 }
-static void make_swapchain(void) {
-    VkSurfaceCapabilitiesKHR caps;
-    VKC(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, surface, &caps));
-    u32 n = 8;
-    VkSurfaceFormatKHR fmts[256]; u32 nf = 0;
-    VKC(vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surface, &nf, NULL));
-    if (nf > 256) nf = 256;
-    { VkResult fr = vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surface, &nf, fmts); if (fr != VK_SUCCESS && fr != VK_INCOMPLETE) { LOG("surface formats: %d", fr); exit(1); } }
-    swap_fmt = fmts[0].format;
-    for (u32 i = 0; i < nf; i++) if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM) swap_fmt = fmts[i].format;
-    VkExtent2D ext = caps.currentExtent;
-    if (ext.width == 0xffffffffu) { int w, h; SDL_GetWindowSizeInPixels(win, &w, &h); ext.width = w; ext.height = h; }
-    swap_w = ext.width; swap_h = ext.height;
-    u32 count = caps.minImageCount + 1;
-    if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
-    VkPresentModeKHR modes[16]; u32 nm = 16, mode = VK_PRESENT_MODE_FIFO_KHR;
-    vkGetPhysicalDeviceSurfacePresentModesKHR(phys, surface, &nm, modes);
-    for (u32 i = 0; i < nm; i++) if (modes[i] == VK_PRESENT_MODE_MAILBOX_KHR) mode = modes[i];
-    VkSwapchainKHR old = swap;
-    VkSwapchainCreateInfoKHR ci = {VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = surface, .minImageCount = count,
-        .imageFormat = swap_fmt, .imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, .imageExtent = ext, .imageArrayLayers = 1,
-        .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT, .preTransform = caps.currentTransform,
-        .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = mode, .clipped = VK_TRUE, .oldSwapchain = old};
-    VKC(vkCreateSwapchainKHR(dev, &ci, NULL, &swap));
-    if (old) vkDestroySwapchainKHR(dev, old, NULL);
-    swap_n = n;
-    VKC(vkGetSwapchainImagesKHR(dev, swap, &swap_n, swap_img));
-    VkSemaphoreCreateInfo smi = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-    for (u32 i = 0; i < swap_n; i++) if (!swap_done[i]) VKC(vkCreateSemaphore(dev, &smi, NULL, &swap_done[i]));
-}
-/* PNG with stored (uncompressed) blocks: enough for test shots */
-static u32 crc_tab[256];
-static u32 crc32_(u32 c, const u8 *p, size_t n) {
-    if (!crc_tab[1]) for (u32 i = 0; i < 256; i++) { u32 x = i; for (int k = 0; k < 8; k++) x = x & 1 ? 0xedb88320u ^ (x >> 1) : x >> 1; crc_tab[i] = x; }
-    c = ~c; while (n--) c = crc_tab[(c ^ *p++) & 255] ^ (c >> 8); return ~c;
-}
-static void be32(u8 *p, u32 v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
-static void png_chunk(FILE *f, const char *t, const u8 *d, u32 n) {
-    u8 b[8]; be32(b, n); memcpy(b + 4, t, 4); fwrite(b, 1, 8, f);
-    if (n) fwrite(d, 1, n, f);
-    u32 c = crc32_(0, (const u8 *)t, 4); c = ~c;
-    for (u32 i = 0; i < n; i++) c = crc_tab[(c ^ d[i]) & 255] ^ (c >> 8);
-    be32(b, ~c); fwrite(b, 1, 4, f);
-}
-static void write_png(const char *path, const u8 *rgba, int w, int h, int stride, int bgr) {
-    FILE *f = fopen(path, "wb");
-    if (!f) return;
-    static const u8 sig[8] = {0x89, 'P', 'N', 'G', 13, 10, 26, 10};
-    fwrite(sig, 1, 8, f);
-    u8 hdr[13]; be32(hdr, w); be32(hdr + 4, h); hdr[8] = 8; hdr[9] = 2; hdr[10] = hdr[11] = hdr[12] = 0;
-    png_chunk(f, "IHDR", hdr, 13);
-    size_t rowb = 1 + w * 3, total = rowb * h;
-    size_t blocks = total / 65535 + 1;
-    u8 *z = malloc(2 + total + blocks * 5 + 4), *o = z;
-    *o++ = 0x78; *o++ = 1;
-    u8 *raw = malloc(total);
-    for (int y = 0; y < h; y++) {
-        u8 *r = raw + y * rowb; *r++ = 0;
-        const u8 *s = rgba + y * stride;
-        for (int x = 0; x < w; x++, s += 4, r += 3) { r[0] = bgr ? s[2] : s[0]; r[1] = s[1]; r[2] = bgr ? s[0] : s[2]; }
-    }
-    u32 a = 1, b = 0;
-    for (size_t i = 0; i < total; i++) { a = (a + raw[i]) % 65521; b = (b + a) % 65521; }
-    for (size_t off = 0; off < total; off += 65535) {
-        size_t n = total - off < 65535 ? total - off : 65535;
-        *o++ = off + n >= total; *o++ = n; *o++ = n >> 8; *o++ = ~n; *o++ = (~n) >> 8;
-        memcpy(o, raw + off, n); o += n;
-    }
-    be32(o, (b << 16) | a); o += 4;
-    png_chunk(f, "IDAT", z, (u32)(o - z));
-    png_chunk(f, "IEND", NULL, 0);
-    fclose(f); free(z); free(raw);
+/* PNG of RGBA (alpha dropped): AntTools' ant_png_write (stored deflate blocks, filter 0, written atomically) */
+static void write_png(const char *path, const u8 *rgba, int w, int h, int stride) {
+    if (!ant_png_write(path, rgba, w, h, stride, ANT_PX_RGBA, 0)) LOG("vk: can't write %s", path);
 }
 /* a texture over mid grey, for looking at atlases */
 void vk_dump_rgba(const char *path, const u8 *rgba, int w, int h) {
     u8 *t = malloc((size_t)w * h * 4);
     for (int i = 0; i < w * h; i++) { int a = rgba[i * 4 + 3]; for (int k = 0; k < 3; k++) t[i * 4 + k] = (u8)((rgba[i * 4 + k] * a + 96 * (255 - a)) / 255); }
-    write_png(path, t, w, h, w * 4, 0);
+    write_png(path, t, w, h, w * 4);
     free(t);
 }
 void vk_set_fullscreen(int on) { if (win) SDL_SetWindowFullscreen(win, on); }
@@ -602,7 +528,7 @@ static void upload_vram(u32 addr, u32 stride, u32 fmt) {
     vram_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     F->so += size;
 }
-void vk_png(const char *path, const u8 *rgba, int w, int h) { write_png(path, rgba, w, h, w * 4, 0); }
+void vk_png(const char *path, const u8 *rgba, int w, int h) { write_png(path, rgba, w, h, w * 4); }
 void vk_present(u32 addr, u32 stride, u32 fmt) {
     game_present();             /* MCLR: its watchers' frame end */
     if (g_native && !g_headless && swap_w) {
@@ -637,9 +563,10 @@ void vk_present(u32 addr, u32 stride, u32 fmt) {
     u32 si = 0;
     VkResult ar = VK_ERROR_OUT_OF_DATE_KHR;
     if (!g_headless) {
-        ar = vkAcquireNextImageKHR(dev, swap, UINT64_MAX, F->acquire, VK_NULL_HANDLE, &si);
-        if (ar == VK_SUCCESS || ar == VK_SUBOPTIMAL_KHR) {
-            VkImage dst = swap_img[si];
+        /* AntTools' ant_vk.c: waits at most 250 ms; no image (out of date, lost, minimised) leaves the frame unpresented */
+        ar = ant_vk_acquire(F->acquire, &si) ? VK_SUCCESS : VK_ERROR_OUT_OF_DATE_KHR;
+        if (ar == VK_SUCCESS) {
+            VkImage dst = ant_vk_sc()->images[si];
             barrier(F->cmd, dst, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
             VkClearColorValue black = {{0, 0, 0, 1}};
             VkImageSubresourceRange rng = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -657,96 +584,71 @@ void vk_present(u32 addr, u32 stride, u32 fmt) {
     }
     int ok = ar == VK_SUCCESS || ar == VK_SUBOPTIMAL_KHR;
     Frame *done = F;
-    submit_frame(ok ? done->acquire : VK_NULL_HANDLE, ok ? swap_done[si] : VK_NULL_HANDLE);
-    if (ok) {
-        VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &swap_done[si], .swapchainCount = 1, .pSwapchains = &swap, .pImageIndices = &si};
-        VkResult pr = vkQueuePresentKHR(queue, &pi);
-        if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) { vkQueueWaitIdle(queue); make_swapchain(); }
-    } else if (!g_headless) { vkQueueWaitIdle(queue); make_swapchain(); }
+    submit_frame(ok ? done->acquire : VK_NULL_HANDLE, ok ? ant_vk_sc()->ready[si] : VK_NULL_HANDLE);
+    /* presents (or with no image only checks), and makes the swapchain again on resize, out-of-date or a lost surface */
+    if (!g_headless) { ant_vk_present(ok ? si : UINT32_MAX); swap_w = ant_vk_sc()->width; swap_h = ant_vk_sc()->height; }
     if (shot || game_read) {
         { extern double t_now(void), t_fence; double t0 = t_now(); VKC(vkWaitForFences(dev, 1, &done->fence, VK_TRUE, UINT64_MAX)); t_fence += t_now() - t0; }
-        if (shot) write_png(shot, shot_p, sw, sh, sw * 4, 0);
+        if (shot) write_png(shot, shot_p, sw, sh, sw * 4);
         if (game_read) game_frame(shot_p, sw, sh);
     }
     frame_counter++;
     frame_begin();
 }
 
-/* Compiled pipelines stay in <user>/cache/pipelines.bin from run to run. The cache's header names the device and driver, and Vulkan ignores one from another. */
+/* Compiled pipelines stay in <user>/cache/pipelines.bin from run to run, through AntTools' ant_vk_cache.c (used only when it is this
+   device's and driver's; written through a temporary file, synced and renamed over). */
 char g_vk_cache_dir[1024];
-static size_t pcache_loaded;
+static AntVkCache *pcache_file;
 void vk_pcache_save(void) {
     if (!pcache) return;
-    LOG("vk: %u pipelines made, %.1f ms in all (slowest %.1f ms); the cache had %lu bytes at start", pipe_n, pipe_ms, pipe_max_ms, (unsigned long)pcache_loaded);
-    size_t n = 0;
-    if (vkGetPipelineCacheData(dev, pcache, &n, NULL) != VK_SUCCESS || !n) return;
-    void *d = malloc(n);
-    char p[1100], tmp[1110];
-    snprintf(p, sizeof p, "%s/pipelines.bin", g_vk_cache_dir); snprintf(tmp, sizeof tmp, "%s.new", p);
-    FILE *f = d && vkGetPipelineCacheData(dev, pcache, &n, d) == VK_SUCCESS ? fopen(tmp, "wb") : NULL;
-    if (f) { int ok = fwrite(d, 1, n, f) == n; if (fclose(f) == 0 && ok) rename(tmp, p); }
-    free(d);
+    LOG("vk: %u pipelines made, %.1f ms in all (slowest %.1f ms); the cache had %lu bytes at start", pipe_n, pipe_ms, pipe_max_ms, (unsigned long)ant_vk_cache_loaded(pcache_file));
+    ant_vk_cache_save(pcache_file);
 }
 static void pcache_open(void) {
-    void *d = NULL; char p[1100];
+    char p[1100];
     if (!g_vk_cache_dir[0]) return;
-    mkdir(g_vk_cache_dir, 0755);
     snprintf(p, sizeof p, "%s/pipelines.bin", g_vk_cache_dir);
-    FILE *f = fopen(p, "rb");
-    if (f) {
-        fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-        if (n > 0 && (d = malloc((size_t)n)) && fread(d, 1, (size_t)n, f) == (size_t)n) pcache_loaded = (size_t)n;
-        fclose(f);
-    }
-    VkPipelineCacheCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = pcache_loaded, .pInitialData = pcache_loaded ? d : NULL};
-    if (vkCreatePipelineCache(dev, &ci, NULL, &pcache) != VK_SUCCESS) {
-        pcache_loaded = 0; ci.initialDataSize = 0; ci.pInitialData = NULL;
-        if (vkCreatePipelineCache(dev, &ci, NULL, &pcache) != VK_SUCCESS) pcache = VK_NULL_HANDLE;
-    }
-    free(d);
+    VkPhysicalDeviceProperties props; vkGetPhysicalDeviceProperties(phys, &props);
+    pcache_file = ant_vk_cache_open(dev, &props, p, vkGetDeviceProcAddr);
+    pcache = ant_vk_cache_handle(pcache_file);
+}
+/* The features the GE renderer needs (ant_vk takes no device without them); anisotropic filtering is added where the device
+   has it. ant_vk asks vk_accept about each device before making it; <prefix>VK_SOFTWARE takes a CPU device only. */
+static VkPhysicalDeviceVulkan13Features want13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .dynamicRendering = VK_TRUE, .synchronization2 = VK_TRUE};
+static VkPhysicalDeviceFeatures2 want = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &want13, .features = {.depthClamp = VK_TRUE}};
+static int vk_software;
+static int vk_accept(VkPhysicalDevice p, void *ctx) {
+    (void)ctx;
+    VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(p, &pp);
+    if (vk_software && pp.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU) return 0;
+    VkPhysicalDeviceFeatures have; vkGetPhysicalDeviceFeatures(p, &have);
+    want.features.samplerAnisotropy = have.samplerAnisotropy;
+    return 1;
 }
 void vk_init(int headless, int scale) {
     g_headless = headless; g_scale = scale; { const char *e = genv("SCALEF"); if (e) g_scale = atof(e); }
-    u32 nx = 0; const char *const *sx = NULL;
     if (!headless) {
         SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "");
         if (!SDL_Init(SDL_INIT_VIDEO)) { LOG("SDL video: %s", SDL_GetError()); exit(1); }
         win = SDL_CreateWindow(g_game.name, 480 * 3, 272 * 3, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
         if (!win) { LOG("SDL window: %s", SDL_GetError()); exit(1); }
-        sx = SDL_Vulkan_GetInstanceExtensions(&nx);
     }
-    VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = g_game.app_id, .apiVersion = VK_API_VERSION_1_3};
-    const char *layers[] = {"VK_LAYER_KHRONOS_validation"};
-    int validate = genv("VK_VALIDATE") != NULL;
-    VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app, .enabledExtensionCount = nx, .ppEnabledExtensionNames = sx,
-        .enabledLayerCount = validate, .ppEnabledLayerNames = layers};
-    VKC(vkCreateInstance(&ici, NULL, &inst));
-    VkPhysicalDevice pd[8]; u32 npd = 8;
-    VKC(vkEnumeratePhysicalDevices(inst, &npd, pd));
-    int software = genv("VK_SOFTWARE") != NULL;
-    phys = VK_NULL_HANDLE;
-    for (u32 i = 0; i < npd; i++) {
-        VkPhysicalDeviceProperties p; vkGetPhysicalDeviceProperties(pd[i], &p);
-        int cpu = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
-        if (software ? cpu : !cpu) { phys = pd[i]; LOG("GPU: %s", p.deviceName); ubo_align = (u32)p.limits.minUniformBufferOffsetAlignment; break; }
-    }
-    if (!phys) { LOG("no Vulkan device"); exit(1); }
-    vkGetPhysicalDeviceMemoryProperties(phys, &memprops);
-    u32 nq = 16; VkQueueFamilyProperties qp[16];
-    vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, qp);
-    for (u32 i = 0; i < nq; i++) if (qp[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) { qfam = i; break; }
-    if (!headless && !SDL_Vulkan_CreateSurface(win, inst, NULL, &surface)) { LOG("surface: %s", SDL_GetError()); exit(1); }
-    float prio = 1;
-    VkDeviceQueueCreateInfo qi = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = qfam, .queueCount = 1, .pQueuePriorities = &prio};
-    const char *dx[] = {VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_KHR_SWAPCHAIN_EXTENSION_NAME};
-    VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .dynamicRendering = VK_TRUE, .synchronization2 = VK_TRUE};
-    VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f13};
-    f2.features.depthClamp = VK_TRUE;
-    { VkPhysicalDeviceFeatures have; vkGetPhysicalDeviceFeatures(phys, &have); g_aniso_ok = have.samplerAnisotropy; f2.features.samplerAnisotropy = have.samplerAnisotropy; }
-    VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi,
-        .enabledExtensionCount = headless ? 1 : 2, .ppEnabledExtensionNames = dx};
-    VKC(vkCreateDevice(phys, &dci, NULL, &dev));
-    vkGetDeviceQueue(dev, qfam, 0, &queue);
+    /* AntTools' ant_vk.c: the instance, the device and (with the window) the swapchain. Switches, <prefix> = g_game.env_prefix:
+       <prefix>VK_VALIDATE the validation layer; <prefix>VK_SOFTWARE a CPU device (lavapipe) only; <prefix>VK_DEVICE=<name part> */
+    static char prefix[64];
+    snprintf(prefix, sizeof prefix, "%s", g_game.env_prefix ? g_game.env_prefix : "");
+    { size_t n = strlen(prefix); if (n && prefix[n - 1] == '_') prefix[n - 1] = 0; }
+    static const char *const dx[] = {VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
+    vk_software = genv("VK_SOFTWARE") != NULL;
+    AntVkDesc d = {.app_name = g_game.app_id, .window = win, .validation = genv("VK_VALIDATE") != NULL, .env_prefix = prefix,
+                   .device_ext = dx, .device_ext_count = 1, .features = &want, .accept = vk_accept};
+    AntVk v;
+    if (!ant_vk_init(&d, &v)) { LOG("no Vulkan device"); exit(1); }
+    phys = v.phys; dev = v.device; queue = v.queue; qfam = v.queue_family; memprops = v.mem;
+    g_aniso_ok = want.features.samplerAnisotropy;
+    ubo_align = (u32)v.props.limits.minUniformBufferOffsetAlignment;
+    LOG("GPU: %s", v.props.deviceName);
     pcache_open();
     push_ds = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(dev, "vkCmdPushDescriptorSetKHR");
     VkShaderModuleCreateInfo si = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof ge_vert, .pCode = ge_vert};
@@ -778,7 +680,7 @@ void vk_init(int headless, int scale) {
         make_buffer(STREAM_U, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &f->ub, &f->um, &f->up_p);
         make_buffer(STREAM_T, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &f->sb, &f->smem, &f->sp);
     }
-    if (!headless) make_swapchain();
+    if (!headless) { ant_vk_swapchain(ANT_VK_MAILBOX_ELSE_FIFO, 0, 0); swap_w = ant_vk_sc()->width; swap_h = ant_vk_sc()->height; }
     frame_begin();
     static u8 whitepx[4] = {255, 255, 255, 255};
     u8 *const lv[1] = {whitepx};

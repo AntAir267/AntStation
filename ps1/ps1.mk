@@ -28,10 +28,16 @@ OPT     ?= -O2
 PS1_DEFS ?=                            # e.g. -DPS1_PROF (the guest-time profile, runtime/prof.c)
 WARN    = -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-unused-label
 SDL3    ?= $(PS1)/../third_party/sdl3
-PS1_CFLAGS = $(OPT) $(PS1_DEFS) -g -fno-strict-aliasing -fwrapv $(WARN) -I$(PS1)/runtime -I$(SDL3)/include -I$(BUILD)/inc
+# Vulkan bring-up, the pipeline cache (vk/) and the PNG writer (util/) from AntTools, the toolkit's own submodule: a game's
+# third_party/antstation needs it checked out too (git submodule update --init --recursive)
+ANTTOOLS ?= $(PS1)/../third_party/anttools
+ifeq ($(wildcard $(ANTTOOLS)/util/ant_util.h),)
+$(error AntTools isn't checked out at $(ANTTOOLS): run `git submodule update --init --recursive` in the game (or the toolkit))
+endif
+PS1_CFLAGS = $(OPT) $(PS1_DEFS) -g -fno-strict-aliasing -fwrapv $(WARN) -I$(PS1)/runtime -I$(SDL3)/include -I$(BUILD)/inc -I$(ANTTOOLS)/vk -I$(ANTTOOLS)/util
 GEN_CFLAGS = $(OPT) $(PS1_DEFS) -g -fno-strict-aliasing -fwrapv $(WARN) -Wno-unused-variable -Wno-tautological-compare -I$(PS1)/runtime -I$(GEN)
 PS1_RUNTIME = main mem hw dma gpu gpu_sw gpu_vk video sio card cdrom xa mdec spu bios interp gte weak prof ovl
-PS1_OBJS = $(foreach f,$(PS1_RUNTIME),$(BUILD)/ps1/$(f).o) $(BUILD)/ps1/pads.o
+PS1_OBJS = $(foreach f,$(PS1_RUNTIME),$(BUILD)/ps1/$(f).o) $(BUILD)/ps1/pads.o $(BUILD)/anttools/ant_vk.o $(BUILD)/anttools/ant_vk_cache.o $(BUILD)/anttools/ant_png.o $(BUILD)/anttools/ant_path.o
 PS1_LIBS = -lpthread -lm -lvulkan -L$(SDL3)/lib -lSDL3 -Wl,-rpath,$(SDL3)/lib
 PS1_HDRS = $(wildcard $(PS1)/runtime/*.h)
 JOBS    ?= $(or $(T7_JOBS),4)
@@ -113,6 +119,13 @@ $(BUILD)/ps1/spu.o: $(PS1)/../runtime/spu2.c $(PS1)/../runtime/spu2.h
 $(BUILD)/ps1/%.o: $(PS1)/runtime/%.c $(PS1_HDRS)
 	@mkdir -p $(BUILD)/ps1
 	$(CC) $(PS1_CFLAGS) -c -o $@ $<
+
+$(BUILD)/anttools/%.o: $(ANTTOOLS)/vk/%.c $(ANTTOOLS)/vk/ant_vk.h
+	@mkdir -p $(BUILD)/anttools
+	$(CC) $(OPT) -g -Wall -I$(SDL3)/include -c -o $@ $<
+$(BUILD)/anttools/%.o: $(ANTTOOLS)/util/%.c $(ANTTOOLS)/util/ant_util.h
+	@mkdir -p $(BUILD)/anttools
+	$(CC) $(OPT) -g -Wall -I$(SDL3)/include -c -o $@ $<
 
 $(BUILD)/ps1/pads.o: $(PS1)/../runtime/pads.c $(PS1)/../runtime/pads.h
 	@mkdir -p $(BUILD)/ps1

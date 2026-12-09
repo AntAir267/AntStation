@@ -14,6 +14,7 @@
 #include <signal.h>
 #include "kernel.h"
 #include "iop.h"
+static void prof_tick(long frame);      /* PS2_PROF, below */
 #include "pad.h"
 #include "game.h"
 
@@ -218,6 +219,7 @@ static void deliver(void) {
         hw_tick(now);
         static long frames; extern long g_max_frames;
         frames++;                       /* every VBLANK counts (--bt-frame works without --frames) */
+        prof_tick(frames);
         if (g_max_frames && frames >= g_max_frames) { LOG("--frames %ld reached", g_max_frames); exit(0); }
         extern long g_bt_frame;
         if (g_bt_frame && frames == g_bt_frame) {          /* --bt-frame N: where the running thread is at VBLANK N */
@@ -255,6 +257,32 @@ static void deliver(void) {
                     (unsigned long long)g_vif_stats[3], (unsigned long long)g_vif_stats[4], (unsigned long long)g_vif_stats[5],
                     (unsigned long long)g_vif_stats[6], (unsigned long long)g_vif_stats[7]);
                 memset(g_vif_stats, 0, sizeof g_vif_stats);
+            }
+        }
+        {   /* PS2_PERF: every 300 VBLANKs, three game-frame markers (DISPFB changes and writes, gs.c;
+               VBLANKs in which the GS drew), wall time and host CPU time. Under PS2_VCLOCK they give
+               the game's own rate; on the wall clock fewer mean the PC didn't keep up (F&F chat) */
+            static int on = -1; static u64 last_ns, last_cpu_ns, last_flips, last_writes, last_kicks, drawn, kicks0, pix0;
+            extern u64 g_gs_flips, g_gs_dispfb_writes, g_gs_kicks, g_gs_pixels;
+            if (on < 0) on = getenv("PS2_PERF") != NULL;
+            if (on) {
+                if (g_gs_kicks != last_kicks) drawn++;
+                last_kicks = g_gs_kicks;
+            }
+            if (on && frames % 300 == 0) {
+                struct timespec ts; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+                u64 now = mono_ns(), cpu = (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
+                if (last_ns) {
+                    double wall = (double)(now - last_ns) / 1e9;
+                    double gf = (double)(g_gs_dispfb_writes - last_writes) / 2;     /* F&F writes DISPFB1 and 2 once a frame */
+                    LOG("perf @%ld %s: 300 VBLANKs in %.2f s wall; %.0f game frames (%.2f/s; DISPFB writes / 2, drawing in %llu VBLANKs); "
+                        "per game frame %.0f primitives, %.0f pixels visited; host CPU %.0f%% of one core",
+                        frames, g_vclock ? "vclock" : "wall", wall, gf, gf / wall, (unsigned long long)drawn,
+                        gf > 0 ? (double)(g_gs_kicks - kicks0) / gf : 0, gf > 0 ? (double)(g_gs_pixels - pix0) / gf : 0,
+                        100.0 * (double)(cpu - last_cpu_ns) / (double)(now - last_ns));
+                }
+                last_ns = now; last_cpu_ns = cpu; last_flips = g_gs_flips; last_writes = g_gs_dispfb_writes; drawn = 0;
+                kicks0 = g_gs_kicks; pix0 = g_gs_pixels;
             }
         }
         iop_core_run();                 /* the IOP core catches up once per frame too */                     /* GS: present the frame the CRTC shows (the GS chat's gs code) */
@@ -551,8 +579,69 @@ void guest_syscall(CPU *c, u32 pc) {
 
 /* A 1 ms host timer marks interrupts as possibly due; translated loops check the flag on every
    backward branch (IRQ_CHECK in ee.h) and come here. */
+/* Test switch PS2_PROF=VBLANK:FILE (F&F chat): from that VBLANK on, sample the host program counter
+   1000 times a second of CPU time (SIGPROF) and, at exit, write "offset count" lines to FILE, offsets
+   into this binary (resolve with nm -n; translated functions are hidden symbols). No system setup,
+   unlike perf. */
+#include <ucontext.h>
+#include <dlfcn.h>
+#define PROF_SLOTS (1 << 18)
+static u64 prof_key[PROF_SLOTS]; static u32 prof_cnt[PROF_SLOTS];
+static long prof_start = -1; static const char *prof_file; static u64 prof_lost;
+static void on_prof(int sig, siginfo_t *si, void *uc) {
+    (void)sig; (void)si;
+    u64 pc = (u64)((ucontext_t *)uc)->uc_mcontext.gregs[REG_RIP];
+    u64 h = (pc * 0x9e3779b97f4a7c15ull) >> 46;
+    for (int i = 0; i < 64; i++, h = (h + 1) & (PROF_SLOTS - 1)) {
+        if (prof_key[h] == pc) { prof_cnt[h]++; return; }
+        if (!prof_key[h]) { prof_key[h] = pc; prof_cnt[h] = 1; return; }
+    }
+    prof_lost++;
+}
+static void prof_write(void) {
+    if (!prof_file || prof_start >= 0) return;          /* never started */
+    struct itimerval off = { { 0, 0 }, { 0, 0 } }; setitimer(ITIMER_PROF, &off, NULL);
+    Dl_info di; u64 base = 0;
+    if (dladdr((void *)&prof_write, &di)) base = (u64)di.dli_fbase;
+    FILE *f = fopen(prof_file, "w"); if (!f) return;
+    for (u32 i = 0; i < PROF_SLOTS; i++) if (prof_key[i]) fprintf(f, "%llx %u\n", (unsigned long long)(prof_key[i] - base), prof_cnt[i]);
+    fclose(f);
+    LOG("PS2_PROF: samples written to %s (%llu lost)", prof_file, (unsigned long long)prof_lost);
+}
+static void prof_tick(long frame) {
+    if (prof_start < 0 || frame < prof_start) return;
+    prof_start = -1;
+    struct sigaction sa = { 0 }; sa.sa_sigaction = on_prof; sa.sa_flags = SA_RESTART | SA_SIGINFO;
+    sigaction(SIGPROF, &sa, NULL);
+    struct itimerval it = { { 0, 1000 }, { 0, 1000 } }; setitimer(ITIMER_PROF, &it, NULL);
+    atexit(prof_write);
+    LOG("PS2_PROF: sampling from VBLANK %ld", frame);
+}
+
 volatile int g_irq_due;
 static void on_alarm(int sig) { (void)sig; g_irq_due = 1; }
+static void wall_timer_start(void) {
+    struct sigaction sa = { 0 };
+    sa.sa_handler = on_alarm;
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGALRM, &sa, NULL);
+    struct itimerval it = { { 0, 1000 }, { 0, 1000 } };
+    setitimer(ITIMER_REAL, &it, NULL);
+}
+/* PS2_VCLOCK_UNTIL=N (with PS2_VCLOCK; for speed checks): the deterministic clock runs until VBLANK
+   N, so a scripted route reaches the same place every time, then the wall clock takes over at the
+   same time value and the rest runs in real time. */
+static u64 vclock_until;
+static void vclock_maybe_end(void) {
+    extern u64 g_gs_frame;
+    if (!vclock_until || g_gs_frame < vclock_until) return;
+    g_start_ns = mono_ns() - v_us * 1000;
+    g_vclock = 0; vclock_until = 0;
+    g_vu_cycles_hook = NULL; g_gs_fill_hook = NULL;
+    g_irq_due = 0;
+    wall_timer_start();
+    LOG("PS2_VCLOCK_UNTIL: wall clock from VBLANK %llu (virtual %llu us)", (unsigned long long)g_gs_frame, (unsigned long long)v_us);
+}
 void irq_check(CPU *c) {
     (void)c;
     if (g_vclock) {                     /* g_irq_due stays 1: count back-edges, poll every 32 us */
@@ -560,6 +649,7 @@ void irq_check(CPU *c) {
         if (++edges < g_vclock * 32) return;
         edges = 0; v_us += 32;
         k_poll();
+        vclock_maybe_end();
         return;
     }
     g_irq_due = 0; k_poll();
@@ -596,6 +686,8 @@ int cop0_cond(CPU *c) { (void)c; return 1; }
 /* -------------------------------------------------------------------------------- start */
 void k_init(u32 entry) {
     g_start_ns = mono_ns();
+    { const char *p = getenv("PS2_PROF"); static char pf[512];
+      if (p && sscanf(p, "%ld:%511s", &prof_start, pf) == 2) prof_file = pf; else prof_start = -1; }
     const char *vc = getenv("PS2_VCLOCK");
     if (vc && atoi(vc) > 0) {
         g_vclock = atoi(vc) == 1 ? 8 : atoi(vc);
@@ -603,14 +695,8 @@ void k_init(u32 entry) {
         if (!getenv("PS2_VCLOCK_NOCHARGE")) { g_vu_cycles_hook = vu_cycles_charge; g_gs_fill_hook = gs_fill_charge; }
         LOG("PS2_VCLOCK: deterministic clock, %d back-edges per microsecond%s", g_vclock,
             g_vu_cycles_hook ? ", VU1 and GS work charged" : "");
-    } else {
-        struct sigaction sa = { 0 };
-        sa.sa_handler = on_alarm;
-        sa.sa_flags = SA_RESTART;
-        sigaction(SIGALRM, &sa, NULL);
-        struct itimerval it = { { 0, 1000 }, { 0, 1000 } };
-        setitimer(ITIMER_REAL, &it, NULL);
-    }
+        const char *u = getenv("PS2_VCLOCK_UNTIL"); if (u) vclock_until = strtoull(u, NULL, 0);
+    } else wall_timer_start();
     next_vsync_us = (u64)VSYNC_US;
     Thread *t = thread_new(1);
     t->entry = entry; t->prio = t->init_prio = 0;
@@ -629,7 +715,7 @@ _Noreturn void k_run(void) {
         }
         /* idle: sleep until the next event, then deliver it */
         u64 now = k_now_us(), due = next_event_us();
-        if (g_vclock) v_us = due > v_us ? due : v_us + 32;   /* nothing runs: jump to the next event (a due
+        if (g_vclock) { v_us = due > v_us ? due : v_us + 32; vclock_maybe_end(); }   /* nothing runs: jump to the next event (a due
                                                                 but blocked one, e.g. a held SIF reply, still moves on) */
         else if (due > now) usleep(due - now > 2000 ? 2000 : (useconds_t)(due - now));
         Thread dummy = { 0 };

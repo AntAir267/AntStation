@@ -85,6 +85,13 @@ its Makefile, SDL3/.venv pointed at a local build. A chat changing toolkit code 
 (`make PS2BOX=<path to the toolkit checkout>`) until the change is tagged, then moves its pin. Release notes
 say "Regenerate: yes/no".
 
+Since the AntTools vk move (after v0.7.0), the toolkit builds AntTools' Vulkan bring-up, pipeline cache and PNG writer from its own
+submodule, third_party/anttools. **A game moving to that release runs one more command** after moving its pin:
+`git submodule update --init --recursive` (a fresh clone: `git clone --recursive`). Nothing changes in its Makefile;
+without it, make stops with "AntTools isn't checked out at .../third_party/anttools".
+Vulkan switches for the window (runtime/video.c): `PS2_VK_VALIDATE=1` (the validation layer; the old
+`TXR0_VK_VALIDATE` still works), `PS2_VK_DEVICE=<part of the name>` (pick the GPU).
+
 ## A PS2 game on AntStation
 
 ```

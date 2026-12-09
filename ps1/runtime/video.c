@@ -17,6 +17,8 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <vulkan/vulkan.h>
+#include "ant_vk.h"
+#include "ant_util.h"
 #include "gpu.h"
 #include "vk_ps1.h"
 #include "game.h"
@@ -30,21 +32,14 @@ void sio_pad_motors(int port, u8 *small, u8 *large);
 static int headless = 1;
 float ps1_display_aspect = 4.0f / 3.0f;
 static SDL_Window *win;
-static VkInstance inst;
-static VkPhysicalDevice phys;
 static VkDevice dev;
 static VkQueue queue;
 static u32 qfam;
-static VkSurfaceKHR surface;
-static VkSwapchainKHR swap;
-static VkImage swap_img[8];
-static u32 swap_n, swap_w, swap_h;
 static VkCommandPool pool;
 static VkCommandBuffer cmd;
 static VkFence fence;
-static VkSemaphore acquired, done[8];
+static VkSemaphore acquired;
 static VkPhysicalDeviceMemoryProperties memprops;
-static int need_resize;
 static VkBuffer stage; static VkDeviceMemory stage_mem; static u8 *stage_map;
 static VkImage frame_img; static VkDeviceMemory frame_mem; static int frame_w, frame_h;
 
@@ -62,90 +57,43 @@ static u32 memtype(u32 bits, VkMemoryPropertyFlags want) {
     exit(3);
 }
 
-static void make_swapchain(void) {
-    VkSurfaceCapabilitiesKHR caps;
-    VKC(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, surface, &caps));
-    VkSurfaceFormatKHR fmts[64]; u32 nf = 64;
-    vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surface, &nf, fmts);
-    VkFormat fmt = fmts[0].format;
-    for (u32 i = 0; i < nf; i++) if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM) fmt = fmts[i].format;
-    VkExtent2D ext = caps.currentExtent;
-    if (ext.width == 0xffffffffu) { int w, h; SDL_GetWindowSizeInPixels(win, &w, &h); ext.width = (u32)w; ext.height = (u32)h; }
-    swap_w = ext.width; swap_h = ext.height;
-    u32 count = caps.minImageCount + 1;
-    if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
-    VkSwapchainKHR old = swap;
-    VkSwapchainCreateInfoKHR ci = { VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = surface, .minImageCount = count,
-        .imageFormat = fmt, .imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, .imageExtent = ext, .imageArrayLayers = 1,
-        .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT, .preTransform = caps.currentTransform,
-        .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE, .oldSwapchain = old };
-    VKC(vkCreateSwapchainKHR(dev, &ci, NULL, &swap));
-    if (old) vkDestroySwapchainKHR(dev, old, NULL);
-    swap_n = 8;
-    VKC(vkGetSwapchainImagesKHR(dev, swap, &swap_n, swap_img));
-    VkSemaphoreCreateInfo smi = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-    for (u32 i = 0; i < swap_n; i++) if (!done[i]) VKC(vkCreateSemaphore(dev, &smi, NULL, &done[i]));
-}
-
-/* the instance and device: the window's (with its surface), or a headless one for the Vulkan renderer. Features the
-   renderer uses are turned on where the device has them (Vulkan 1.3 dynamic rendering and synchronization2, push
-   descriptors, dual-source blending, depth bounds). <PREFIX>_VK_VALIDATE adds the Khronos validation layer. */
+/* the instance, device and swapchain: AntTools' ant_vk.c, with the window (its surface) or headless for the Vulkan renderer.
+   Features the renderer uses are turned on where the device has them (Vulkan 1.3 dynamic rendering and synchronization2,
+   push descriptors, dual-source blending, depth bounds): ant_vk asks pick_features about each device before making it.
+   <PREFIX>_VK_VALIDATE adds the Khronos validation layer, <PREFIX>_VK_DEVICE=<name part> picks the device (PREFIX: the
+   game's env_prefix, else PS1, as ps1_genv). The swapchain is FIFO, made again on resize, out-of-date and a lost surface. */
 Ps1Vk ps1vk;
 static int vk_made, vk_renderer_ok;
-static void make_instance(const char *const *ext, u32 next) {
-    VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "antstation-ps1", .apiVersion = VK_API_VERSION_1_3 };
-    const char *layers[] = { "VK_LAYER_KHRONOS_validation" };
-    const int validate = ps1_genv("VK_VALIDATE") != NULL;
-    VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app, .enabledExtensionCount = next,
-        .ppEnabledExtensionNames = ext, .enabledLayerCount = (u32)validate, .ppEnabledLayerNames = layers };
-    VKC(vkCreateInstance(&ici, NULL, &inst));
-    ps1vk.inst = inst;
-}
-static int has_ext(VkPhysicalDevice p, const char *name) {
-    u32 n = 0;
-    vkEnumerateDeviceExtensionProperties(p, NULL, &n, NULL);
-    VkExtensionProperties *e = calloc(n ? n : 1, sizeof *e);
-    vkEnumerateDeviceExtensionProperties(p, NULL, &n, e);
-    int ok = 0;
-    for (u32 i = 0; i < n; i++) if (!strcmp(e[i].extensionName, name)) ok = 1;
-    free(e);
-    return ok;
-}
-static void make_device(int swapchain) {
-    VkPhysicalDevice pd[8]; u32 npd = 8;
-    VKC(vkEnumeratePhysicalDevices(inst, &npd, pd));
-    if (!npd) { ps1_logf("video: no Vulkan device\n"); exit(3); }
-    for (u32 i = 0; i < npd && !phys; i++) {
-        VkPhysicalDeviceProperties p; vkGetPhysicalDeviceProperties(pd[i], &p);
-        if (p.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU) phys = pd[i];
-    }
-    if (!phys) phys = pd[0];
-    vkGetPhysicalDeviceProperties(phys, &ps1vk.props);
-    ps1_logf("video: GPU %s\n", ps1vk.props.deviceName);
-    vkGetPhysicalDeviceMemoryProperties(phys, &memprops);
-    u32 nq = 16; VkQueueFamilyProperties qp[16];
-    vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, qp);
-    for (u32 i = 0; i < nq; i++) if (qp[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) { qfam = i; break; }
-    float prio = 1;
-    VkDeviceQueueCreateInfo qi = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = qfam, .queueCount = 1, .pQueuePriorities = &prio };
-    VkPhysicalDeviceVulkan13Features f13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
+static VkPhysicalDeviceVulkan13Features e13;
+static VkPhysicalDeviceFeatures2 ef2;
+static int pick_features(VkPhysicalDevice p, void *ctx) {
+    (void)ctx;
+    VkPhysicalDeviceVulkan13Features f13 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
     VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f13 };
-    vkGetPhysicalDeviceFeatures2(phys, &f2);
-    const int push = has_ext(phys, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
-    VkPhysicalDeviceVulkan13Features e13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-        .dynamicRendering = f13.dynamicRendering, .synchronization2 = f13.synchronization2 };
-    VkPhysicalDeviceFeatures ef = { .dualSrcBlend = f2.features.dualSrcBlend, .depthBounds = f2.features.depthBounds };
-    const char *dx[2]; u32 ndx = 0;
-    if (swapchain) dx[ndx++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
-    if (push) dx[ndx++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
-    VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &e13, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi,
-        .enabledExtensionCount = ndx, .ppEnabledExtensionNames = dx, .pEnabledFeatures = &ef };
-    VKC(vkCreateDevice(phys, &dci, NULL, &dev));
-    vkGetDeviceQueue(dev, qfam, 0, &queue);
-    ps1vk.phys = phys; ps1vk.dev = dev; ps1vk.queue = queue; ps1vk.qfam = qfam; ps1vk.mem = memprops;
-    ps1vk.dual_src = ef.dualSrcBlend; ps1vk.depth_bounds = ef.depthBounds;
+    vkGetPhysicalDeviceFeatures2(p, &f2);
+    e13.dynamicRendering = f13.dynamicRendering; e13.synchronization2 = f13.synchronization2;
+    memset(&ef2.features, 0, sizeof ef2.features);
+    ef2.features.dualSrcBlend = f2.features.dualSrcBlend; ef2.features.depthBounds = f2.features.depthBounds;
+    return 1;
+}
+static void vk_log(const char *line) { ps1_logf("video: %s\n", line); }
+static void make_vk(void) {
+    e13 = (VkPhysicalDeviceVulkan13Features){ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
+    ef2 = (VkPhysicalDeviceFeatures2){ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &e13 };
+    static const char *const opt[] = { VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME };
+    AntVkDesc d = { .app_name = "antstation-ps1", .window = win, .env_prefix = g_game.env_prefix ? g_game.env_prefix : "PS1",
+                    .optional_ext = opt, .optional_ext_count = 1, .features = &ef2, .accept = pick_features };
+    AntVk v;
+    ant_vk_log(vk_log);
+    if (!ant_vk_init(&d, &v)) { ps1_logf("video: no Vulkan device\n"); exit(3); }
+    dev = v.device; queue = v.queue; qfam = v.queue_family; memprops = v.mem;
+    ps1vk.inst = v.instance; ps1vk.phys = v.phys; ps1vk.dev = dev; ps1vk.queue = queue; ps1vk.qfam = qfam; ps1vk.mem = memprops;
+    ps1vk.props = v.props;
+    ps1_logf("video: GPU %s\n", ps1vk.props.deviceName);
+    const int push = ant_vk_has_ext(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    ps1vk.dual_src = ef2.features.dualSrcBlend; ps1vk.depth_bounds = ef2.features.depthBounds;
     ps1vk.push_ds = push ? (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(dev, "vkCmdPushDescriptorSetKHR") : NULL;
-    vk_renderer_ok = push && f13.dynamicRendering && f13.synchronization2;
+    vk_renderer_ok = push && e13.dynamicRendering && e13.synchronization2;
     if (!vk_renderer_ok) ps1_logf("video: this device lacks what the Vulkan renderer needs (1.3 dynamic rendering, synchronization2, push descriptors)\n");
     vk_made = 1;
 }
@@ -159,13 +107,12 @@ static void make_present_objects(void) {
     VkSemaphoreCreateInfo smi = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
     VKC(vkCreateSemaphore(dev, &smi, NULL, &acquired));
 }
-float ps1_window_aspect(void) { return (headless || !swap_h) ? 16.0f / 9.0f : (float)swap_w / (float)swap_h; }
+float ps1_window_aspect(void) { const AntVkSwapchain *sc = ant_vk_sc(); return (headless || !sc->height) ? 16.0f / 9.0f : (float)sc->width / (float)sc->height; }
 
 int video_vk_context(void) {
     if (!vk_made) {
         if (!headless) return 0;
-        make_instance(NULL, 0);
-        make_device(0);
+        make_vk();
     }
     return vk_renderer_ok;
 }
@@ -174,12 +121,9 @@ static int window_init(void) {
     if (!SDL_Init(SDL_INIT_VIDEO)) { ps1_logf("video: SDL: %s; running headless\n", SDL_GetError()); return 0; }
     win = SDL_CreateWindow(g_game.name ? g_game.name : "AntStation PS1", 640 * 2, 480 * 2, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
     if (!win) { ps1_logf("video: SDL window: %s; running headless\n", SDL_GetError()); return 0; }
-    u32 nx = 0; const char *const *sx = SDL_Vulkan_GetInstanceExtensions(&nx);
-    make_instance(sx, nx);
-    if (!SDL_Vulkan_CreateSurface(win, inst, NULL, &surface)) { ps1_logf("video: Vulkan surface: %s\n", SDL_GetError()); exit(3); }
-    make_device(1);
+    make_vk();
     make_present_objects();
-    make_swapchain();
+    ant_vk_swapchain(1, 0, 0);
     return 1;
 }
 
@@ -218,7 +162,9 @@ static void barrier(VkImage img, VkImageLayout from, VkImageLayout to) {
 
 /* the swapchain image: the picture in src (TRANSFER_SRC_OPTIMAL), scaled to 4:3 with black bars */
 static void blit_present(VkImage src, int w, int h, u32 idx) {
-    VkImage dst = swap_img[idx];
+    const AntVkSwapchain *sc = ant_vk_sc();
+    const u32 swap_w = sc->width, swap_h = sc->height;
+    VkImage dst = sc->images[idx];
     barrier(dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkClearColorValue black = { { 0, 0, 0, 1 } };
     VkImageSubresourceRange all = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
@@ -236,21 +182,16 @@ static void submit_present(u32 idx) {
     VKC(vkEndCommandBuffer(cmd));
     VkPipelineStageFlags stage_w = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1, .pWaitSemaphores = &acquired, .pWaitDstStageMask = &stage_w,
-        .commandBufferCount = 1, .pCommandBuffers = &cmd, .signalSemaphoreCount = 1, .pSignalSemaphores = &done[idx] };
+        .commandBufferCount = 1, .pCommandBuffers = &cmd, .signalSemaphoreCount = 1, .pSignalSemaphores = &ant_vk_sc()->ready[idx] };
     VKC(vkQueueSubmit(queue, 1, &si, fence));
-    VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &done[idx],
-        .swapchainCount = 1, .pSwapchains = &swap, .pImageIndices = &idx };
-    VkResult r = vkQueuePresentKHR(queue, &pi);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) need_resize = 1;
+    ant_vk_present(idx);
     n_presented++;
 }
 void video_present_vk(VkImage src, int w, int h) {
-    if (headless || !swap) return;
-    if (need_resize) { vkDeviceWaitIdle(dev); make_swapchain(); need_resize = 0; }
+    if (headless) return;
     VKC(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
     u32 idx;
-    VkResult r = vkAcquireNextImageKHR(dev, swap, UINT64_MAX, acquired, VK_NULL_HANDLE, &idx);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR) { need_resize = 1; return; }
+    if (!ant_vk_acquire(acquired, &idx)) { ant_vk_present(UINT32_MAX); return; }   /* none now: made again when it can be */
     VKC(vkResetFences(dev, 1, &fence));
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     VKC(vkBeginCommandBuffer(cmd, &bi));
@@ -260,13 +201,11 @@ void video_present_vk(VkImage src, int w, int h) {
 }
 
 static void present(const u8 *px, int w, int h) {
-    if (need_resize) { vkDeviceWaitIdle(dev); make_swapchain(); need_resize = 0; }
     VKC(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
     frame_resources(w, h);
     memcpy(stage_map, px, (size_t)w * (size_t)h * 4);
     u32 idx;
-    VkResult r = vkAcquireNextImageKHR(dev, swap, UINT64_MAX, acquired, VK_NULL_HANDLE, &idx);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR) { need_resize = 1; return; }
+    if (!ant_vk_acquire(acquired, &idx)) { ant_vk_present(UINT32_MAX); return; }   /* none now: made again when it can be */
     VKC(vkResetFences(dev, 1, &fence));
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     VKC(vkBeginCommandBuffer(cmd, &bi));
@@ -278,44 +217,10 @@ static void present(const u8 *px, int w, int h) {
     submit_present(idx);
 }
 
-/* ---------------------------------------------------------------- PNG (stored deflate blocks, as runtime/video.c) */
-static u32 crc_tab[256];
-static u32 crc32_(u32 c, const u8 *p, size_t n) {
-    if (!crc_tab[1]) for (u32 i = 0; i < 256; i++) { u32 x = i; for (int k = 0; k < 8; k++) x = x & 1 ? 0xedb88320u ^ (x >> 1) : x >> 1; crc_tab[i] = x; }
-    c = ~c; while (n--) c = crc_tab[(c ^ *p++) & 255] ^ (c >> 8); return ~c;
-}
-static void be32(u8 *p, u32 v) { p[0] = (u8)(v >> 24); p[1] = (u8)(v >> 16); p[2] = (u8)(v >> 8); p[3] = (u8)v; }
-static void png_chunk(FILE *f, const char *t, const u8 *d, u32 n) {
-    u8 b[8]; be32(b, n); memcpy(b + 4, t, 4); fwrite(b, 1, 8, f);
-    if (n) fwrite(d, 1, n, f);
-    u32 c = crc32_(0, (const u8 *)t, 4); c = crc32_(c, d, n); be32(b, c); fwrite(b, 1, 4, f);
-}
+/* ---------------------------------------------------------------- PNG: AntTools' ant_png_write (stored deflate blocks, filter 0,
+   written atomically; the alpha byte dropped) */
 void video_write_png(const char *path, const u8 *px, int w, int h) {
-    FILE *f = fopen(path, "wb");
-    if (!f) { ps1_logf("video: can't write %s\n", path); return; }
-    fwrite("\x89PNG\r\n\x1a\n", 1, 8, f);
-    u8 hdr[13]; be32(hdr, (u32)w); be32(hdr + 4, (u32)h); hdr[8] = 8; hdr[9] = 2; hdr[10] = hdr[11] = hdr[12] = 0;
-    png_chunk(f, "IHDR", hdr, 13);
-    const size_t row = (size_t)w * 3 + 1, raw_n = row * (size_t)h;
-    u8 *raw = malloc(raw_n);
-    for (int y = 0; y < h; y++) {
-        raw[(size_t)y * row] = 0;
-        for (int x = 0; x < w; x++) memcpy(raw + (size_t)y * row + 1 + (size_t)x * 3, px + ((size_t)y * (size_t)w + (size_t)x) * 4, 3);
-    }
-    const size_t nblk = (raw_n + 65534) / 65535, zn = 2 + raw_n + nblk * 5 + 4;
-    u8 *z = malloc(zn), *q = z;
-    *q++ = 0x78; *q++ = 0x01;
-    u32 a = 1, b = 0;
-    for (size_t i = 0; i < raw_n; i++) { a = (a + raw[i]) % 65521; b = (b + a) % 65521; }
-    for (size_t off = 0; off < raw_n; off += 65535) {
-        const u32 n = raw_n - off > 65535 ? 65535 : (u32)(raw_n - off);
-        *q++ = off + n >= raw_n; *q++ = (u8)n; *q++ = (u8)(n >> 8); *q++ = (u8)~n; *q++ = (u8)((~n) >> 8);
-        memcpy(q, raw + off, n); q += n;
-    }
-    be32(q, b << 16 | a); q += 4;
-    png_chunk(f, "IDAT", z, (u32)(q - z));
-    png_chunk(f, "IEND", NULL, 0);
-    fclose(f); free(raw); free(z);
+    if (!ant_png_write(path, px, w, h, w * 4, ANT_PX_RGBA, 0)) ps1_logf("video: can't write %s\n", path);
 }
 
 static inline void c15(u8 *o, u16 c) {
@@ -402,7 +307,6 @@ static void input(void) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_EVENT_QUIT) { ps1_logf("video: window closed\n"); longjmp(ps1_exit_jmp, 1); }
-            if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) need_resize = 1;
             if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && !game_key((int)e.key.key, 1)) keys |= key_bits(e.key.key);
             if (e.type == SDL_EVENT_KEY_UP) { game_key((int)e.key.key, 0); keys &= (u16)~key_bits(e.key.key); }
         }

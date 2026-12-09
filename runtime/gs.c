@@ -25,6 +25,7 @@
 
 static u64 pmode, smode1, smode2 = 3, srfsh, synch1, synch2, syncv;   /* SMODE2: INT, FFMD (see gs_set_crt) */
 static u64 dispfb[2], display[2], extbuf, extdata, extwrite, bgcolor, busdir, siglblid;
+u64 g_gs_flips, g_gs_dispfb_writes;     /* PS2_PERF (kernel.c): DISPFB1/2 changes and writes */
 #define CSR_RESET_VALUE 0x551b4000ull       /* ID 0x55, REV 0x1B, FIFO empty */
 static u64 csr = CSR_RESET_VALUE;
 static int odd_field;
@@ -77,9 +78,9 @@ void gs_priv_write(u32 a, u64 v) {
     case 0x0040: synch1 = v; break;
     case 0x0050: synch2 = v; break;
     case 0x0060: syncv = v; break;
-    case 0x0070: dispfb[0] = v; break;
+    case 0x0070: if (dispfb[0] != v) g_gs_flips++; g_gs_dispfb_writes++; dispfb[0] = v; break;
     case 0x0080: display[0] = v; break;
-    case 0x0090: dispfb[1] = v; break;
+    case 0x0090: if (dispfb[1] != v) g_gs_flips++; g_gs_dispfb_writes++; dispfb[1] = v; break;
     case 0x00a0: display[1] = v; break;
     case 0x00b0: extbuf = v; break;
     case 0x00c0: extdata = v; break;

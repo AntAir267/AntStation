@@ -1,12 +1,14 @@
 /* The window and the Vulkan presenter. For now it shows one RGBA image per frame, scaled to fit
    with black bars (movies; later the GS renderer's output goes through the same swapchain).
    Headless (--headless, or no display) it keeps no window and can dump frames as PNG.
-   Instance/device/swapchain setup follows mclr-native/runtime/vk.c (public domain). */
+   The instance, device and swapchain come from AntTools' vk/ant_vk.c. */
 #define _GNU_SOURCE
 #include <string.h>
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <vulkan/vulkan.h>
+#include "ant_vk.h"
+#include "ant_util.h"
 #include "kernel.h"
 #include "video.h"
 #include "pad.h"
@@ -17,22 +19,14 @@
 
 static int headless;
 static SDL_Window *win;
-static VkInstance inst;
-static VkPhysicalDevice phys;
 static VkDevice dev;
 static VkQueue queue;
 static u32 qfam;
-static VkSurfaceKHR surface;
-static VkSwapchainKHR swap;
-static VkImage swap_img[8];
-static u32 swap_n, swap_w, swap_h;
-static VkFormat swap_fmt;
 static VkCommandPool pool;
 static VkCommandBuffer cmd;
 static VkFence fence;
-static VkSemaphore acquired, done[8];
+static VkSemaphore acquired;
 static VkPhysicalDeviceMemoryProperties memprops;
-static int need_resize;
 
 /* the uploaded frame */
 static VkBuffer stage; static VkDeviceMemory stage_mem; static u8 *stage_map; static u32 stage_size;
@@ -47,31 +41,7 @@ static u32 memtype(u32 bits, VkMemoryPropertyFlags want) {
     fatal("no Vulkan memory type %#x", want);
 }
 
-static void make_swapchain(void) {
-    VkSurfaceCapabilitiesKHR caps;
-    VKC(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, surface, &caps));
-    VkSurfaceFormatKHR fmts[64]; u32 nf = 64;
-    vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surface, &nf, fmts);
-    swap_fmt = fmts[0].format;
-    for (u32 i = 0; i < nf; i++) if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM) swap_fmt = fmts[i].format;
-    VkExtent2D ext = caps.currentExtent;
-    if (ext.width == 0xffffffffu) { int w, h; SDL_GetWindowSizeInPixels(win, &w, &h); ext.width = w; ext.height = h; }
-    swap_w = ext.width; swap_h = ext.height;
-    u32 count = caps.minImageCount + 1;
-    if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
-    VkSwapchainKHR old = swap;
-    VkSwapchainCreateInfoKHR ci = { VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = surface, .minImageCount = count,
-        .imageFormat = swap_fmt, .imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, .imageExtent = ext, .imageArrayLayers = 1,
-        .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT, .preTransform = caps.currentTransform,
-        .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE, .oldSwapchain = old };
-    VKC(vkCreateSwapchainKHR(dev, &ci, NULL, &swap));
-    if (old) vkDestroySwapchainKHR(dev, old, NULL);
-    swap_n = 8;
-    VKC(vkGetSwapchainImagesKHR(dev, swap, &swap_n, swap_img));
-    VkSemaphoreCreateInfo smi = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-    for (u32 i = 0; i < swap_n; i++) if (!done[i]) VKC(vkCreateSemaphore(dev, &smi, NULL, &done[i]));
-}
-
+static void vk_log(const char *line) { LOG("%s", line); }
 static void video_init_window(int want_headless, const char *dump, int every) {
     dump_dir = dump; dump_every = every > 0 ? every : 1;
     headless = want_headless;
@@ -79,32 +49,15 @@ static void video_init_window(int want_headless, const char *dump, int every) {
     if (!SDL_Init(SDL_INIT_VIDEO)) { LOG("SDL video: %s; running headless", SDL_GetError()); headless = 1; return; }
     win = SDL_CreateWindow(g_game.name ? g_game.name : "AntStation", 640 * 2, 448 * 2, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
     if (!win) fatal("SDL window: %s", SDL_GetError());
-    u32 nx = 0; const char *const *sx = SDL_Vulkan_GetInstanceExtensions(&nx);
-    VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "txr0", .apiVersion = VK_API_VERSION_1_3 };
-    const char *layers[] = { "VK_LAYER_KHRONOS_validation" };
-    int validate = getenv("TXR0_VK_VALIDATE") != NULL;
-    VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app, .enabledExtensionCount = nx,
-        .ppEnabledExtensionNames = sx, .enabledLayerCount = validate, .ppEnabledLayerNames = layers };
-    VKC(vkCreateInstance(&ici, NULL, &inst));
-    VkPhysicalDevice pd[8]; u32 npd = 8;
-    VKC(vkEnumeratePhysicalDevices(inst, &npd, pd));
-    for (u32 i = 0; i < npd && !phys; i++) {
-        VkPhysicalDeviceProperties p; vkGetPhysicalDeviceProperties(pd[i], &p);
-        if (p.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU) { phys = pd[i]; LOG("GPU: %s", p.deviceName); }
-    }
-    if (!phys) phys = pd[0];
-    vkGetPhysicalDeviceMemoryProperties(phys, &memprops);
-    u32 nq = 16; VkQueueFamilyProperties qp[16];
-    vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, qp);
-    for (u32 i = 0; i < nq; i++) if (qp[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) { qfam = i; break; }
-    if (!SDL_Vulkan_CreateSurface(win, inst, NULL, &surface)) fatal("Vulkan surface: %s", SDL_GetError());
-    float prio = 1;
-    VkDeviceQueueCreateInfo qi = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = qfam, .queueCount = 1, .pQueuePriorities = &prio };
-    const char *dx[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
-    VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi,
-        .enabledExtensionCount = 1, .ppEnabledExtensionNames = dx };
-    VKC(vkCreateDevice(phys, &dci, NULL, &dev));
-    vkGetDeviceQueue(dev, qfam, 0, &queue);
+    /* PS2_VK_VALIDATE / PS2_VK_DEVICE=<name part>; TXR0_VK_VALIDATE, the old name, still works */
+    const char *tv = getenv("TXR0_VK_VALIDATE");
+    AntVkDesc d = { .app_name = g_game.name ? g_game.name : "AntStation", .api_version = VK_API_VERSION_1_1, .window = win,
+                    .env_prefix = "PS2", .validation = tv != NULL };
+    AntVk v;
+    ant_vk_log(vk_log);
+    if (!ant_vk_init(&d, &v)) fatal("no Vulkan device for the window");
+    dev = v.device; queue = v.queue; qfam = v.queue_family; memprops = v.mem;
+    LOG("GPU: %s", v.props.deviceName);
     VkCommandPoolCreateInfo pci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = qfam };
     VKC(vkCreateCommandPool(dev, &pci, NULL, &pool));
     VkCommandBufferAllocateInfo ai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
@@ -113,7 +66,7 @@ static void video_init_window(int want_headless, const char *dump, int every) {
     VKC(vkCreateFence(dev, &fi, NULL, &fence));
     VkSemaphoreCreateInfo smi = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
     VKC(vkCreateSemaphore(dev, &smi, NULL, &acquired));
-    make_swapchain();
+    ant_vk_swapchain(1, 0, 0);
 }
 
 static void frame_resources(int w, int h) {
@@ -154,44 +107,9 @@ static void barrier(VkImage img, VkImageLayout from, VkImageLayout to) {
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
 }
 
-/* PNG with stored (uncompressed) deflate blocks, as in mclr-native's vk.c */
-static u32 crc_tab[256];
-static u32 crc32_(u32 c, const u8 *p, size_t n) {
-    if (!crc_tab[1]) for (u32 i = 0; i < 256; i++) { u32 x = i; for (int k = 0; k < 8; k++) x = x & 1 ? 0xedb88320u ^ (x >> 1) : x >> 1; crc_tab[i] = x; }
-    c = ~c; while (n--) c = crc_tab[(c ^ *p++) & 255] ^ (c >> 8); return ~c;
-}
-static void be32(u8 *p, u32 v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
-static void png_chunk(FILE *f, const char *t, const u8 *d, u32 n) {
-    u8 b[8]; be32(b, n); memcpy(b + 4, t, 4); fwrite(b, 1, 8, f);
-    if (n) fwrite(d, 1, n, f);
-    u32 c = crc32_(0, (const u8 *)t, 4); c = crc32_(c, d, n); be32(b, c); fwrite(b, 1, 4, f);
-}
+/* PNG of an RGBA picture (alpha dropped): AntTools' ant_png_write (stored deflate blocks, filter 0, written atomically) */
 void video_write_png(const char *path, const u8 *rgba, int w, int h) {
-    FILE *f = fopen(path, "wb");
-    if (!f) return;
-    fwrite("\x89PNG\r\n\x1a\n", 1, 8, f);
-    u8 hdr[13]; be32(hdr, w); be32(hdr + 4, h); hdr[8] = 8; hdr[9] = 2; hdr[10] = hdr[11] = hdr[12] = 0;
-    png_chunk(f, "IHDR", hdr, 13);
-    size_t row = (size_t)w * 3 + 1, raw_n = row * h;
-    u8 *raw = malloc(raw_n);
-    for (int y = 0; y < h; y++) {
-        raw[y * row] = 0;
-        for (int x = 0; x < w; x++) memcpy(raw + y * row + 1 + x * 3, rgba + ((size_t)y * w + x) * 4, 3);
-    }
-    size_t nblk = (raw_n + 65534) / 65535, zn = 2 + raw_n + nblk * 5 + 4;
-    u8 *z = malloc(zn), *q = z;
-    *q++ = 0x78; *q++ = 0x01;
-    u32 a = 1, b = 0;
-    for (size_t i = 0; i < raw_n; i++) { a = (a + raw[i]) % 65521; b = (b + a) % 65521; }
-    for (size_t off = 0; off < raw_n; off += 65535) {
-        u32 n = raw_n - off > 65535 ? 65535 : (u32)(raw_n - off);
-        *q++ = off + n >= raw_n; *q++ = n; *q++ = n >> 8; *q++ = ~n; *q++ = (~n) >> 8;
-        memcpy(q, raw + off, n); q += n;
-    }
-    be32(q, b << 16 | a); q += 4;
-    png_chunk(f, "IDAT", z, (u32)(q - z));
-    png_chunk(f, "IEND", NULL, 0);
-    fclose(f); free(raw); free(z);
+    if (!ant_png_write(path, rgba, w, h, w * 4, ANT_PX_RGBA, 0)) LOG("video: can't write %s", path);
 }
 
 /* Show an RGBA image (w x h, 4:3 picture) this frame. */
@@ -203,13 +121,13 @@ void video_present_rgba(const u8 *rgba, int w, int h) {
         video_write_png(path, rgba, w, h); dump_count++;
     }
     if (headless) return;
-    if (need_resize) { vkDeviceWaitIdle(dev); make_swapchain(); need_resize = 0; }
     VKC(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
     frame_resources(w, h);
     memcpy(stage_map, rgba, (size_t)w * h * 4);
     u32 idx;
-    VkResult r = vkAcquireNextImageKHR(dev, swap, UINT64_MAX, acquired, VK_NULL_HANDLE, &idx);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR) { need_resize = 1; return; }
+    if (!ant_vk_acquire(acquired, &idx)) { ant_vk_present(UINT32_MAX); return; }   /* none now: made again when it can be */
+    const AntVkSwapchain *sc = ant_vk_sc();
+    const u32 swap_w = sc->width, swap_h = sc->height;
     VKC(vkResetFences(dev, 1, &fence));
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     VKC(vkBeginCommandBuffer(cmd, &bi));
@@ -217,7 +135,7 @@ void video_present_rgba(const u8 *rgba, int w, int h) {
     VkBufferImageCopy bc = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { w, h, 1 } };
     vkCmdCopyBufferToImage(cmd, stage, frame_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bc);
     barrier(frame_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    VkImage dst = swap_img[idx];
+    VkImage dst = sc->images[idx];
     barrier(dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkClearColorValue black = { { 0, 0, 0, 1 } };
     VkImageSubresourceRange all = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
@@ -233,12 +151,9 @@ void video_present_rgba(const u8 *rgba, int w, int h) {
     VKC(vkEndCommandBuffer(cmd));
     VkPipelineStageFlags stage_w = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1, .pWaitSemaphores = &acquired, .pWaitDstStageMask = &stage_w,
-        .commandBufferCount = 1, .pCommandBuffers = &cmd, .signalSemaphoreCount = 1, .pSignalSemaphores = &done[idx] };
+        .commandBufferCount = 1, .pCommandBuffers = &cmd, .signalSemaphoreCount = 1, .pSignalSemaphores = &sc->ready[idx] };
     VKC(vkQueueSubmit(queue, 1, &si, fence));
-    VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &done[idx],
-        .swapchainCount = 1, .pSwapchains = &swap, .pImageIndices = &idx };
-    r = vkQueuePresentKHR(queue, &pi);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) need_resize = 1;
+    ant_vk_present(idx);                /* (the window's size checked here: Wayland reports no resize) */
 }
 
 /* Keyboard for now (controllers come with the shared pad code): arrows = D-pad, Enter = Start,
@@ -334,7 +249,6 @@ void video_pump(void) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_EVENT_QUIT) { LOG("window closed"); exit(0); }
-            if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) need_resize = 1;
             if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) keys |= key_bits(e.key.key);
             if (e.type == SDL_EVENT_KEY_UP) keys &= ~key_bits(e.key.key);
         }

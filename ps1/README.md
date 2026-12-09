@@ -86,6 +86,13 @@ ps1/tests/
                             cross-image pass adds every address they call in the EXE to its entries
 ```
 tests/games/ac3 is the worked example (Makefile, config/, game/, its overlays from ACE.BPB).
+
+Since the AntTools vk move (after v0.7.0), the toolkit builds AntTools' Vulkan bring-up, pipeline cache and PNG writer from its own
+submodule, third_party/anttools. **A game moving to that release runs one more command** after moving its pin:
+`git submodule update --init --recursive` (a fresh clone: `git clone --recursive`). Nothing changes in its Makefile;
+without it, make stops with "AntTools isn't checked out at .../third_party/anttools".
+Vulkan switches: `<PREFIX>_VK_VALIDATE=1` as before, `<PREFIX>_VK_DEVICE=<part of the name>` (new; PREFIX is
+g_game.env_prefix, else PS1).
 `make` translates the EXE into gen/ when it, psxc.py or config/ changes, compiles the runtime and gen/, and links
 build/<BIN>. Run: `build/<BIN> [options] disc1.bin [disc2.bin]` (boots SYSTEM.CNF's BOOT like the console, or
 g_game.boot) or `--exe PROGRAM.EXE`. Options: `--frames N` (stop after N fields), `--stats N` (a stats line every N

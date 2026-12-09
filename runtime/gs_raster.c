@@ -196,7 +196,9 @@ static u32 z_max(u32 psm) {
     }
 }
 
+u64 g_gs_pixels;                        /* PS2_PERF (kernel.c, F&F chat): pixels visited (before the scissor test) */
 static void shade(const Setup *s, int x, int y, const Attr *at) {
+    g_gs_pixels++;
     if (x < s->scax0 || x > s->scax1 || y < s->scay0 || y > s->scay1) return;
     if (s->scanmsk == 2 && !(y & 1)) return;
     if (s->scanmsk == 3 && (y & 1)) return;

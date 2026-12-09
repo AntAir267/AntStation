@@ -56,7 +56,7 @@ Translator by hand: `python3 -I psp/tools/mipsc.py EBOOT.elf gen config`.
 
 Test switches are the game's prefix + name (`genv("KEYS")` reads RBU_KEYS for Rock Band): KEYS, MONKEY, SHOT_T,
 WATCH_ADDR, GE_DUMP, TEX_DUMP, DEC_CHECK, NO_MERGE, WAV, AUDIO_TEST, ATRAC_DEBUG, ATRAC_WATCH, ATLOG, TIME_CALLERS,
-DLG_INPUT, SAVE_INPUT, OSK_INPUT, VK_VALIDATE, VK_SOFTWARE, SCALEF.
+DLG_INPUT, SAVE_INPUT, OSK_INPUT, VK_VALIDATE, VK_SOFTWARE, VK_DEVICE, SCALEF.
 
 ### Hooks (game.h; defaults in weak.c, a game defines the same name to replace one)
 
@@ -150,6 +150,13 @@ git@github.com:AntAir267/AntStation-Toolkit.git, private, since 2026-11-23) chec
 Makefile points ANTSTATION there. The checkout is inside the game's repo, so worker syncs carry the
 tagged toolkit, never the toolkit's working main. Moving up = check out a newer tag, then the game's
 own checks. Rock Band Unplugged pinned this way first (v0.1.0, 2026-11-18).
+
+Since the AntTools vk move (after v0.7.0), the toolkit builds AntTools' Vulkan bring-up, pipeline cache and PNG writer from its own
+submodule, third_party/anttools. **A game moving to that release runs one more command** after moving its pin:
+`git submodule update --init --recursive` (a fresh clone: `git clone --recursive`). Nothing changes in its Makefile;
+without it, make stops with "AntTools isn't checked out at .../third_party/anttools".
+Vulkan switches keep their names (prefix + VK_VALIDATE, VK_SOFTWARE); prefix + `VK_DEVICE=<part of the name>` picks
+the GPU (new).
 
 ## Building on the worker PCs
 psp.mk's PSP_THIRD (SDL3 + FFmpeg builds, ~23 MB, not in git) defaults to the game's own third_party/ (the toolkit's

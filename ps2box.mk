@@ -16,9 +16,15 @@ GENFLAGS = -O2 -fno-strict-aliasing -fwrapv -fno-math-errno -ffp-contract=off -f
 # window, Vulkan presenter and movies (runtime/video.c, movie.c): SDL3 is a local build in
 # third_party/sdl3 (copied from mclr-native), FFmpeg (libavcodec; YUV->RGBA is done in movie.c) is the system's
 SDL3    ?= $(PS2BOX)/third_party/sdl3
-RTFLAGS  = -O2 -g -fno-strict-aliasing -fwrapv -fno-math-errno -ffp-contract=off $(MARCH) -Wall -Wno-unused-function $(INC) -I$(SDL3)/include $(shell pkg-config --cflags libavcodec) $(RTEXTRA)
+# Vulkan bring-up, the pipeline cache (vk/) and the PNG writer (util/) from AntTools, the toolkit's own submodule: a game's
+# third_party/antstation needs it checked out too (git submodule update --init --recursive)
+ANTTOOLS ?= $(PS2BOX)/third_party/anttools
+ifeq ($(wildcard $(ANTTOOLS)/util/ant_util.h),)
+$(error AntTools isn't checked out at $(ANTTOOLS): run `git submodule update --init --recursive` in the game (or the toolkit))
+endif
+RTFLAGS  = -O2 -g -fno-strict-aliasing -fwrapv -fno-math-errno -ffp-contract=off $(MARCH) -Wall -Wno-unused-function $(INC) -I$(SDL3)/include -I$(ANTTOOLS)/vk -I$(ANTTOOLS)/util $(shell pkg-config --cflags libavcodec) $(RTEXTRA)
 RT_SRC  := $(wildcard $(PS2BOX)/runtime/*.c)
-RT_OBJ  := $(RT_SRC:$(PS2BOX)/runtime/%.c=$(O)/rt/%.o)
+RT_OBJ  := $(RT_SRC:$(PS2BOX)/runtime/%.c=$(O)/rt/%.o) $(O)/anttools/ant_vk.o $(O)/anttools/ant_vk_cache.o $(O)/anttools/ant_png.o $(O)/anttools/ant_path.o
 GAME_SRC := $(wildcard game/*.c)
 GAME_OBJ := $(GAME_SRC:game/%.c=$(O)/game/%.o)
 GEN_SRC  = $(wildcard gen/f_*.c gen/vu_progs.c) gen/dispatch.c
@@ -43,6 +49,12 @@ $(O)/rt/%.o: $(PS2BOX)/runtime/%.c $(wildcard $(PS2BOX)/runtime/*.h) gen/image.h
 $(O)/game/%.o: game/%.c $(wildcard $(PS2BOX)/runtime/*.h) $(wildcard game/*.h) gen/image.h
 	@mkdir -p $(O)/game
 	$(CC) $(RTFLAGS) -c $< -o $@
+$(O)/anttools/%.o: $(ANTTOOLS)/vk/%.c $(ANTTOOLS)/vk/ant_vk.h
+	@mkdir -p $(O)/anttools
+	$(CC) -O2 -g $(MARCH) -Wall -I$(SDL3)/include -c $< -o $@
+$(O)/anttools/%.o: $(ANTTOOLS)/util/%.c $(ANTTOOLS)/util/ant_util.h
+	@mkdir -p $(O)/anttools
+	$(CC) -O2 -g $(MARCH) -Wall -I$(SDL3)/include -c $< -o $@
 # the translated VU programs inline the VU runtime: rebuild them when it changes (a stale
 # vu_progs.o kept the old flag timing on the farm, 2026-11-24)
 $(O)/gen/vu_progs.o: $(PS2BOX)/runtime/vu_ops.h $(PS2BOX)/runtime/vu.h $(PS2BOX)/runtime/kernel.h

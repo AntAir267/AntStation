@@ -88,9 +88,27 @@ void hle_sceAudioChRelease(CPU *c) {
 void hle_sceAudioSetChannelDataLen(CPU *c) { if (A0 < 8) ch[A0].samples = A1; V0 = 0; }
 void hle_sceAudioChangeChannelConfig(CPU *c) { if (A0 < 8) ch[A0].fmt = A1; V0 = 0; }
 void hle_sceAudioChangeChannelVolume(CPU *c) { if (A0 < 8) { ch[A0].vl = A1; ch[A0].vr = A2; } V0 = 0; }
+/* Samples of a channel not yet heard. With sound on, block_for keeps the SDL stream a cushion ahead and never moves
+   free_at, so the answer is what the stream still holds plus the device's own buffer. Games take their song clock
+   from this (Rock Band Unplugged f_08a35de8: samples written minus rest, over the rate [verified: translated code]);
+   answering 0 there put the clock ahead of the sound by the whole queue. */
+static u32 rest_frames(u32 n) {
+    static int devframes = -1;
+    if (devframes < 0) { SDL_AudioSpec s; int f = 0; devframes = dev && SDL_GetAudioDeviceFormat(dev, &s, &f) ? f : 0; }
+    int q = ch[n].st ? SDL_GetAudioStreamQueued(ch[n].st) : 0;
+    /* an empty stream answers 0: the games wait for 0 when they stop a sound (Rock Band 0x088d5330, 0x089b6548) */
+    return q > 0 ? (u32)(q / 4) + (u32)devframes : 0;
+}
 void hle_sceAudioGetChannelRestLength(CPU *c) {
     u64 now = k_now();
-    V0 = A0 < 8 && ch[A0].free_at > now ? (u32)((ch[A0].free_at - now) * 44100 / 1000000) : 0;
+    u32 clock = A0 < 8 && ch[A0].free_at > now ? (u32)((ch[A0].free_at - now) * 44100 / 1000000) : 0;
+    u32 rest = A0 < 8 && ch[A0].st && audio_up() && !genv("AUDIO_REST_OLD") ? rest_frames(A0) : clock;
+    if (genv("AUDIO_REST_LOG") && A0 < 8) {
+        static u64 last;
+        if (now - last > 1000000) { last = now; LOG("audio rest ch%u: answered %u, queued+device %u (%.1f ms)", (unsigned)A0, rest,
+            ch[A0].st && audio_up() ? rest_frames(A0) : 0, (ch[A0].st && audio_up() ? rest_frames(A0) : 0) * 1000.0 / 44100); }
+    }
+    V0 = rest;
 }
 static void output(CPU *c, u32 chan, u32 buf, s32 vl, s32 vr) {
     if (chan >= 8) { V0 = 0x80260002; return; }

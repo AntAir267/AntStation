@@ -24,9 +24,9 @@
 #define _GNU_SOURCE
 #include <math.h>
 #include <stddef.h>
-#include <sys/stat.h>
 #include <time.h>
 #include "vk_ps1.h"
+#include "ant_vk.h"
 #include "ps1_vk_game.h"
 #include "ps1_vert.h"
 #include "ps1_frag.h"
@@ -192,45 +192,19 @@ static VkPipeline make_pipe(VkShaderModule vs, VkShaderModule fs, int kind, int 
     return p;
 }
 
+/* the saved pipelines, through AntTools' ant_vk_cache.c: used only when the file is this device's and driver's, written through a
+   temporary file, synced and renamed over (a crash or two copies of a game at once never leave a broken cache) */
+static AntVkCache *cache_file;
 static void cache_load(void) {
     const char *home = getenv("HOME");
     snprintf(cache_path, sizeof cache_path, "%s/.local/share/%s/cache/ps1_pipelines.bin", home ? home : ".",
              g_game.share_dir ? g_game.share_dir : "antstation-ps1");
-    void *data = NULL; size_t n = 0;
-    FILE *f = fopen(cache_path, "rb");
-    if (f) {
-        fseek(f, 0, SEEK_END); n = (size_t)ftell(f); fseek(f, 0, SEEK_SET);
-        data = malloc(n ? n : 1);
-        if (fread(data, 1, n, f) != n) n = 0;
-        fclose(f);
-    }
-    cache_loaded = n;
-    VkPipelineCacheCreateInfo ci = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = n, .pInitialData = data };
-    if (vkCreatePipelineCache(V->dev, &ci, NULL, &pcache) != VK_SUCCESS) { ci.initialDataSize = 0; VKC(vkCreatePipelineCache(V->dev, &ci, NULL, &pcache)); }
-    free(data);
+    cache_file = ant_vk_cache_open(V->dev, &V->props, cache_path, vkGetDeviceProcAddr);
+    if (!cache_file) { ps1_logf("gpu_vk: no pipeline cache\n"); exit(3); }
+    pcache = ant_vk_cache_handle(cache_file);
+    cache_loaded = ant_vk_cache_loaded(cache_file);
 }
-static void mkdirs(const char *path) {
-    char p[1024]; snprintf(p, sizeof p, "%s", path);
-    for (char *s = p + 1; *s; s++) if (*s == '/') { *s = 0; mkdir(p, 0755); *s = '/'; }
-}
-static void cache_save(void) {
-    size_t n = 0;
-    if (!pcache || vkGetPipelineCacheData(V->dev, pcache, &n, NULL) != VK_SUCCESS || !n) return;
-    void *d = malloc(n);
-    if (vkGetPipelineCacheData(V->dev, pcache, &n, d) == VK_SUCCESS) {
-        /* written beside it and renamed over, so a crash mid-write never leaves a broken cache (as psp/runtime/vk.c) */
-        mkdirs(cache_path);
-        char tmp[sizeof cache_path + 8];
-        snprintf(tmp, sizeof tmp, "%s.new", cache_path);
-        FILE *f = fopen(tmp, "wb");
-        if (f) {
-            int ok = fwrite(d, 1, n, f) == n;
-            ok = (fclose(f) == 0) && ok;
-            if (!ok || rename(tmp, cache_path)) remove(tmp);
-        }
-    }
-    free(d);
-}
+static void cache_save(void) { ant_vk_cache_save(cache_file); }
 
 /* ---------------------------------------------------------------- frames */
 static void begin_frame(void) {

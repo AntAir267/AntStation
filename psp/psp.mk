@@ -9,6 +9,12 @@ ANTSTATION ?= $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/..)
 PSP      ?= $(ANTSTATION)/psp
 # SDL3 (shared) and FFmpeg (static libavcodec/libavutil) builds, not in git: the game's own third_party/ by default
 PSP_THIRD ?= $(CURDIR)/third_party
+# Vulkan bring-up, the pipeline cache (vk/) and the PNG writer (util/) from AntTools, the toolkit's own submodule: a game's
+# third_party/antstation needs it checked out too (git submodule update --init --recursive)
+ANTTOOLS ?= $(ANTSTATION)/third_party/anttools
+ifeq ($(wildcard $(ANTTOOLS)/util/ant_util.h),)
+$(error AntTools isn't checked out at $(ANTTOOLS): run `git submodule update --init --recursive` in the game (or the toolkit))
+endif
 ifeq ($(origin CC),default)
 CC = clang-20
 endif
@@ -18,11 +24,11 @@ MARCH  ?= -march=x86-64-v2
 JOBS   ?= 4
 INC      = -I$(PSP)/runtime -Igen -Igame
 GENFLAGS = -O2 -fno-strict-aliasing -fwrapv -fno-math-errno -ffp-contract=off -fno-stack-protector -fomit-frame-pointer -fno-exceptions -fvisibility=hidden $(MARCH) -w -g1 $(INC)
-RTFLAGS  = -O2 -g -fno-strict-aliasing -fwrapv -fno-math-errno -ffp-contract=off $(MARCH) -Wall -Wno-unused-function $(INC) -I$(O)/inc $(if $(RTEXTRA),$(RTEXTRA),-I$(PSP_THIRD)/sdl3/include -I$(PSP_THIRD)/ffmpeg-rel/include)
+RTFLAGS  = -O2 -g -fno-strict-aliasing -fwrapv -fno-math-errno -ffp-contract=off $(MARCH) -Wall -Wno-unused-function $(INC) -I$(O)/inc -I$(ANTTOOLS)/vk -I$(ANTTOOLS)/util $(if $(RTEXTRA),$(RTEXTRA),-I$(PSP_THIRD)/sdl3/include -I$(PSP_THIRD)/ffmpeg-rel/include)
 GEN_SRC  = $(wildcard gen/*.c)
 GEN_OBJ  = $(GEN_SRC:gen/%.c=$(O)/gen/%.o)
 RT_SRC  := $(wildcard $(PSP)/runtime/*.c)
-RT_OBJ  := $(RT_SRC:$(PSP)/runtime/%.c=$(O)/rt/%.o)
+RT_OBJ  := $(RT_SRC:$(PSP)/runtime/%.c=$(O)/rt/%.o) $(O)/anttools/ant_vk.o $(O)/anttools/ant_vk_cache.o $(O)/anttools/ant_png.o $(O)/anttools/ant_path.o
 GAME_SRC := $(wildcard game/*.c)
 GAME_OBJ := $(GAME_SRC:game/%.c=$(O)/game/%.o)
 LIBS    ?= -lm -lpthread -lvulkan -L$(PSP_THIRD)/ffmpeg-rel/lib -lavcodec -lavutil -L$(PSP_THIRD)/sdl3/lib -lSDL3 -Wl,-rpath,$(PSP_THIRD)/sdl3/lib $(LIBEXTRA)
@@ -43,6 +49,12 @@ $(O)/gen/%.o: gen/%.c gen/funcs.h $(PSP)/runtime/cpu.h
 	$(CC) $(GENFLAGS) -c $< -o $@
 $(O)/rt/%.o: $(PSP)/runtime/%.c $(wildcard $(PSP)/runtime/*.h) gen/hle.h gen/image.h
 	@mkdir -p $(O)/rt
+	$(CC) $(RTFLAGS) -c $< -o $@
+$(O)/anttools/%.o: $(ANTTOOLS)/vk/%.c $(ANTTOOLS)/vk/ant_vk.h
+	@mkdir -p $(O)/anttools
+	$(CC) $(RTFLAGS) -c $< -o $@
+$(O)/anttools/%.o: $(ANTTOOLS)/util/%.c $(ANTTOOLS)/util/ant_util.h
+	@mkdir -p $(O)/anttools
 	$(CC) $(RTFLAGS) -c $< -o $@
 $(O)/game/%.o: game/%.c $(wildcard $(PSP)/runtime/*.h) $(wildcard game/*.h) gen/hle.h gen/image.h
 	@mkdir -p $(O)/game
