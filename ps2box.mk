@@ -24,7 +24,7 @@ $(error AntTools isn't checked out at $(ANTTOOLS): run `git submodule update --i
 endif
 RTFLAGS  = -O2 -g -fno-strict-aliasing -fwrapv -fno-math-errno -ffp-contract=off $(MARCH) -Wall -Wno-unused-function $(INC) -I$(SDL3)/include -I$(ANTTOOLS)/vk -I$(ANTTOOLS)/util $(shell pkg-config --cflags libavcodec) $(RTEXTRA)
 RT_SRC  := $(wildcard $(PS2BOX)/runtime/*.c)
-RT_OBJ  := $(RT_SRC:$(PS2BOX)/runtime/%.c=$(O)/rt/%.o) $(O)/anttools/ant_vk.o $(O)/anttools/ant_vk_cache.o $(O)/anttools/ant_png.o $(O)/anttools/ant_path.o
+RT_OBJ  := $(RT_SRC:$(PS2BOX)/runtime/%.c=$(O)/rt/%.o) $(O)/anttools/ant_vk.o $(O)/anttools/ant_vk_cache.o $(O)/anttools/ant_png.o $(O)/anttools/ant_path.o $(O)/anttools/ant_wav.o $(O)/anttools/ant_log.o
 GAME_SRC := $(wildcard game/*.c)
 GAME_OBJ := $(GAME_SRC:game/%.c=$(O)/game/%.o)
 GEN_SRC  = $(wildcard gen/f_*.c gen/vu_progs.c) gen/dispatch.c

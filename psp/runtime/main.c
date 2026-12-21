@@ -2,11 +2,13 @@
 #define _GNU_SOURCE
 #include "kernel.h"
 #include "image.h"
+#include "ant_util.h"
 #include <sys/mman.h>
 #include <asm/prctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <stdlib.h>
+#include <string.h>
 #include <signal.h>
 #include <execinfo.h>
 
@@ -72,12 +74,16 @@ static void on_alarm(int sig) {
 }
 
 int main(int argc, char **argv) {
-    const char *home = getenv("HOME");
+    /* the player's folder through AntTools ant_dir: ~/.local/share/<share_dir> on Linux, or <PREFIX>USER_DIR, portable
+       mode, Windows' %APPDATA%; "." when there's none. --data below still wins. */
     static char disc[512], save[512], elf[512];
-    snprintf(disc, sizeof disc, "%s/.local/share/%s/game", home, g_game.share_dir);
-    snprintf(save, sizeof save, "%s/.local/share/%s/save", home, g_game.share_dir);
     static char data[400];
-    snprintf(data, sizeof data, "%s/.local/share/%s", home, g_game.share_dir);
+    char pfx[64];
+    snprintf(pfx, sizeof pfx, "%s", g_game.env_prefix ? g_game.env_prefix : "");
+    if (*pfx && pfx[strlen(pfx) - 1] == '_') pfx[strlen(pfx) - 1] = 0;      /* "RBU_" -> RBU_USER_DIR */
+    if (!ant_dir(ANT_DIR_DATA, g_game.share_dir, pfx, data, sizeof data)) snprintf(data, sizeof data, ".");
+    snprintf(disc, sizeof disc, "%s/game", data);
+    snprintf(save, sizeof save, "%s/save", data);
     for (int i = 1; i + 1 < argc; i++) if (!strcmp(argv[i], "--data")) {   /* disc/, game/, elf/ and save/ live here */
         snprintf(data, sizeof data, "%s", argv[i + 1]);
         snprintf(disc, sizeof disc, "%s/game", data);

@@ -10,24 +10,17 @@
 #include "iop.h"
 #include "pad.h"
 #include "game.h"
+#include "ant_util.h"
 
 int g_log_level = 1;
 long g_max_frames, g_bt_frame;                 /* --frames N: exit after N VBLANKs (scripted runs) */
 const char *g_data_dir;
 
-/* Log lines; a line identical to the previous one is counted, not repeated. */
+/* Log lines, through AntTools ant_log (thread-safe); a line identical to the previous one is counted, not repeated. */
 void log_line(const char *fmt, ...) {
-    static char last[512];
-    static unsigned repeats;
-    char line[512];
     va_list ap; va_start(ap, fmt);
-    vsnprintf(line, sizeof line, fmt, ap);
+    ant_vlogf(ANT_LOG_ALWAYS, fmt, ap);
     va_end(ap);
-    if (!strcmp(line, last)) { repeats++; return; }
-    if (repeats) fprintf(stderr, "  (previous line %u more times)\n", repeats);
-    repeats = 0;
-    strcpy(last, line);
-    fputs(line, stderr); fputc('\n', stderr);
 }
 
 _Noreturn void fatal(const char *fmt, ...) {
@@ -63,8 +56,13 @@ void ee_float_mode(void) {
 }
 
 int main(int argc, char **argv) {
-    static char def[1024];
-    snprintf(def, sizeof def, "%s/.local/share/%s/disc", getenv("HOME"), g_game.share_dir);
+    ant_log_open(&(AntLogDesc){.no_stamp = 1});     /* stderr, lines as given */
+    atexit(ant_log_close);                          /* says a last run of repeats */
+    /* the player's folder through AntTools ant_dir: ~/.local/share/<share_dir> on Linux ($XDG_DATA_HOME, portable
+       mode and Windows' %APPDATA% too); "." when there's none */
+    static char def[1024], share[1024];
+    if (!ant_dir(ANT_DIR_DATA, g_game.share_dir, NULL, share, sizeof share)) snprintf(share, sizeof share, ".");
+    ant_join(def, sizeof def, share, "disc");
     g_data_dir = def;
     int headless = 0, dump_every = 1;
     const char *dump = NULL;

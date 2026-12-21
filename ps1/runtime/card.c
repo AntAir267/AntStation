@@ -14,6 +14,7 @@
 #include <errno.h>
 #include "ps1.h"
 #include "game.h"
+#include "ant_util.h"
 
 #define CARD_SIZE (128 * 1024)
 static u8 img[2][CARD_SIZE];
@@ -54,9 +55,13 @@ void card_init_default(void) {
     char d[1024];
     if (dir_given) snprintf(d, sizeof d, "%s", dir_set);
     else {
-        const char *home = getenv("HOME");
-        if (ps1_headless || !home) { ps1_logf("card: no cards (headless run without --cards)\n"); return; }
-        snprintf(d, sizeof d, "%s/.local/share/%s/cards", home, g_game.share_dir ? g_game.share_dir : "antstation-ps1");
+        char share[900];
+        if (ps1_headless) { ps1_logf("card: no cards (headless run without --cards)\n"); return; }
+        /* AntTools ant_dir: ~/.local/share/<share_dir> on Linux, or <PREFIX>_USER_DIR, portable mode, %APPDATA% */
+        if (!ant_dir(ANT_DIR_DATA, g_game.share_dir ? g_game.share_dir : "antstation-ps1", g_game.env_prefix, share, sizeof share)) {
+            ps1_logf("card: no cards (no folder for them)\n"); return;
+        }
+        snprintf(d, sizeof d, "%s/cards", share);
     }
     for (int s = 0; s < 2; s++) {
         snprintf(path[s], sizeof path[s], "%s/card%d.mcd", d, s + 1);

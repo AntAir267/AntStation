@@ -336,6 +336,32 @@ static void test_spu2(void) {
     EQ((rreg(0x1A8) << 16 | rreg(0x1AA)), 0xA000 + 32, "TSA moved on by the transfer");
 }
 
+/* PS2_SPU2_WAV (set by `make -f tests/iop.mk check`): the recorder through AntTools ant_wav makes a 48 kHz
+   stereo 16-bit WAV whose sizes agree with the frames mixed */
+static void test_spu2_wav(void) {
+    const char *path = getenv("PS2_SPU2_WAV");
+    if (!path || !*path) return;
+    spu2_close();                                       /* the core reset at start opened one already */
+    remove(path);
+    spu2_reset();                                       /* opens a new recording */
+    run_batches(8);
+    spu2_close();
+    FILE *f = fopen(path, "rb");
+    u8 h[44] = {0};
+    const size_t got = f ? fread(h, 1, sizeof h, f) : 0;
+    long size = 0;
+    if (f) { fseek(f, 0, SEEK_END); size = ftell(f); fclose(f); }
+    const u32 riff = h[4] | h[5] << 8 | h[6] << 16 | (u32)h[7] << 24, data = h[40] | h[41] << 8 | h[42] << 16 | (u32)h[43] << 24;
+    EQ(got, 44, "WAV header written");
+    check(!memcmp(h, "RIFF", 4) && !memcmp(h + 8, "WAVEfmt ", 8) && !memcmp(h + 36, "data", 4), "WAV chunk names", 0, 0);
+    EQ(h[22] | h[23] << 8, 2, "WAV channels");
+    EQ(h[24] | h[25] << 8 | h[26] << 16 | (u32)h[27] << 24, 48000, "WAV rate");
+    EQ(h[34], 16, "WAV bits");
+    check(data > 0 && data % 4 == 0, "WAV holds whole stereo frames", data, 0);
+    EQ(riff, data + 36, "RIFF size matches the data");
+    EQ((u64)size, (u64)data + 44, "file size matches the data");
+}
+
 int main(void) {
     stub_log = fopen("/dev/null", "w");
     stub_now_us = 0;
@@ -344,6 +370,7 @@ int main(void) {
     iop_core_reset();
     test_kernel();
     test_spu2();
+    test_spu2_wav();
     printf("iop test: %d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }

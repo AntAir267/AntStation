@@ -65,32 +65,19 @@ void spu_cd_push(s16 l, s16 r) {
 }
 
 /* ---------------------------------------------------------------- out: WAV, SDL */
-static FILE *p1_wav;
-static u64 p1_wav_frames;
+static AntWav *p1_wav;                        /* AntTools ant_wav: 44.1 kHz stereo, header kept current every second */
 static const char *p1_wav_path;
-static void p1_wav_header(void) {
-    const u32 bytes = (u32)(p1_wav_frames * 4);
-    const u32 w[] = { 0x46464952u, 36 + bytes, 0x45564157u, 0x20746D66u, 16, 0x00020001u, 44100, 44100 * 4, 0x00100004u, 0x61746164u, bytes };
-    fseek(p1_wav, 0, SEEK_SET);
-    fwrite(w, 4, sizeof w / 4, p1_wav);
-    fseek(p1_wav, 0, SEEK_END);
-    fflush(p1_wav);
-}
 void spu_set_wav(const char *path) { p1_wav_path = path; }
 void spu_close(void) {
     if (!p1_wav) return;
-    p1_wav_header();
-    fclose(p1_wav);
+    const double secs = ant_wav_secs(p1_wav);
+    ant_wav_close(p1_wav);
     p1_wav = NULL;
-    ps1_logf("spu: wrote %llu samples (%.2f s) to %s\n", (unsigned long long)p1_wav_frames, p1_wav_frames / 44100.0, p1_wav_path);
+    ps1_logf("spu: wrote %.0f samples (%.2f s) to %s\n", secs * 44100.0, secs, p1_wav_path);
 }
 static SDL_AudioStream *p1_stream;
 static void p1_out(const s16 *s, u32 frames) {
-    if (p1_wav) {
-        fwrite(s, 4, frames, p1_wav);
-        p1_wav_frames += frames;
-        if (p1_wav_frames % 44100 < frames) p1_wav_header();
-    }
+    if (p1_wav) ant_wav_s16(p1_wav, s, (int)frames);
     if (p1_stream && SDL_GetAudioStreamQueued(p1_stream) < 44100 * 4 / 5) SDL_PutAudioStreamData(p1_stream, s, (int)frames * 4);
 }
 
@@ -105,8 +92,8 @@ void spu_init(void) {
     k->regs[0x33C >> 1] = 3;                     /* the reverb area ends at the end of the PS1's 512 KB */
     if (!p1_wav_path) p1_wav_path = ps1_genv("SPU_WAV");
     if (p1_wav_path && *p1_wav_path) {
-        p1_wav = fopen(p1_wav_path, "wb");
-        if (p1_wav) { p1_wav_header(); ps1_logf("spu: writing the sound to %s\n", p1_wav_path); }
+        p1_wav = ant_wav_open(p1_wav_path, 44100, 2, 0);
+        if (p1_wav) { ps1_logf("spu: writing the sound to %s\n", p1_wav_path); }
         else ps1_logf("spu: can't write %s\n", p1_wav_path);
     }
     if (!ps1_headless && !ps1_genv("NOAUDIO")) {

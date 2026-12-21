@@ -24,6 +24,7 @@
 #include "kernel.h"
 #include "iop.h"
 #include "game.h"
+#include "ant_util.h"
 
 static u32 rd32(const u8 *p) { u32 v; memcpy(&v, p, 4); return v; }
 static void wr32(u8 *p, u32 v) { memcpy(p, &v, 4); }
@@ -35,9 +36,12 @@ static int dir_pos;                       /* GetDir continuation */
 
 static void card_root(void) {
     if (root[0]) return;
-    snprintf(root, sizeof root, "%s/.local/share/%s/memcard/port0", getenv("HOME"), g_game.share_dir);
-    char tmp[1024]; snprintf(tmp, sizeof tmp, "%s/.local/share/%s/memcard", getenv("HOME"), g_game.share_dir);
-    mkdir(tmp, 0755); mkdir(root, 0755);
+    /* <the player's folder>/memcard/port0 through AntTools ant_dir (~/.local/share/<share_dir> on Linux, as the disc
+       folder in main.c; TXR0's OK 2026-12-21); "." when there's none */
+    char share[900];
+    if (!ant_dir(ANT_DIR_DATA, g_game.share_dir, NULL, share, sizeof share)) snprintf(share, sizeof share, ".");
+    snprintf(root, sizeof root, "%s/memcard/port0", share);
+    ant_mkdirs(root);
 }
 
 /* card path (absolute or relative to the current dir) -> host path; NULL if it tries to leave */

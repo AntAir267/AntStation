@@ -17,6 +17,7 @@
    flags live in the voice. */
 #include "iopcore.h"
 #include "spu2.h"
+#include "ant_util.h"
 #ifndef SPU2_NO_SDL
 #include <SDL3/SDL.h>
 #endif
@@ -88,29 +89,16 @@ void (*g_spu2_sink)(const s16 *samples, u32 frames);
 const Spu2Stats *spu2_stats(void) { return &stats; }
 
 /* --------------------------------------------------------------------------------- output */
-static FILE *wav;
-static u64 wav_frames, wav_synced;
-static void wav_header(void) {
-    const u32 bytes = (u32)(wav_frames * 4);
-    const u32 w[] = { 0x46464952u, 36 + bytes, 0x45564157u, 0x20746D66u, 16, 0x00020001u, 48000, 48000 * 4, 0x00100004u, 0x61746164u, bytes };
-    fseek(wav, 0, SEEK_SET);
-    fwrite(w, 4, sizeof w / 4, wav);
-    fseek(wav, 0, SEEK_END);
-    fflush(wav);
-    wav_synced = wav_frames;
-}
-static void wav_write(const s16 *s, u32 frames) {
-    if (!wav || wav_frames + frames > (0xFFFFFFFFull - 36) / 4) return;
-    fwrite(s, 4, frames, wav);
-    wav_frames += frames;
-    if (wav_frames - wav_synced >= 48000) wav_header();
-}
+/* PS2_SPU2_WAV=path: the mixed output as a 48 kHz stereo WAV (AntTools ant_wav: the header is kept current every
+   second, so a killed run still leaves a file that plays) */
+static AntWav *wav;
+static void wav_write(const s16 *s, u32 frames) { if (wav) ant_wav_s16(wav, s, (int)frames); }
 void spu2_close(void) {
     if (!wav) return;
-    wav_header();
-    fclose(wav);
+    const double secs = ant_wav_secs(wav);
+    ant_wav_close(wav);
     wav = NULL;
-    LOG("[spu2] wrote %llu samples (%.2f s) of sound", (unsigned long long)wav_frames, wav_frames / 48000.0);
+    LOG("[spu2] wrote %.0f samples (%.2f s) of sound", secs * 48000.0, secs);
 }
 
 #ifndef SPU2_NO_SDL
@@ -665,9 +653,8 @@ void spu2_reset(void) {
     memset(&stats, 0, sizeof stats);
     const char *path = getenv("PS2_SPU2_WAV");
     if (path && *path && !wav) {
-        wav = fopen(path, "wb");
-        wav_frames = wav_synced = 0;
-        if (wav) { wav_header(); atexit(spu2_close); LOG("[spu2] writing the sound to %s", path); }
+        wav = ant_wav_open(path, 48000, 2, 0);
+        if (wav) { atexit(spu2_close); LOG("[spu2] writing the sound to %s", path); }
         else LOG("[spu2] can't write %s", path);
     }
 }

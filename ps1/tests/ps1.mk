@@ -16,10 +16,11 @@ AC3_DISC ?= $(abspath $(CURDIR)/../ac3-electrosphere/disc/english/ac3-lwt-disc1.
 AC3_SHA = 15cf074d0a5c4f52c7bb5502d68a30836d2222f674f5ca342778fe21b3154e16
 JOBS    ?= $(or $(T7_JOBS),4)
 WARN    = -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-unused-label
-ORACLE_CFLAGS = -O2 -g -fno-strict-aliasing -fwrapv $(WARN) -Iruntime -Itests -DSPU2_NO_SDL
-GEN_CFLAGS = -O1 -g -fno-strict-aliasing -fwrapv $(WARN) -Wno-unused-variable -Wno-tautological-compare -Ips1/runtime -Ips1/tests
+ANTTOOLS ?= third_party/anttools
+ORACLE_CFLAGS = -I$(ANTTOOLS)/util -O2 -g -fno-strict-aliasing -fwrapv $(WARN) -Iruntime -Itests -DSPU2_NO_SDL
+GEN_CFLAGS = -I$(ANTTOOLS)/vk -I$(ANTTOOLS)/util -O1 -g -fno-strict-aliasing -fwrapv $(WARN) -Wno-unused-variable -Wno-tautological-compare -Ips1/runtime -Ips1/tests
 CORE    = runtime/iopcore.c runtime/iop_kernel.c runtime/iop_kernel_hw.c runtime/iop_kernel_libs.c runtime/iop_kernel_sif.c \
-          runtime/iop_kernel_cdvd.c runtime/spu2.c runtime/cd.c runtime/iofs.c
+          runtime/iop_kernel_cdvd.c runtime/spu2.c runtime/cd.c runtime/iofs.c $(ANTTOOLS)/util/ant_wav.c $(ANTTOOLS)/util/ant_path.c
 TOOLS   = ps1/tools/psxc.py ps1/tools/insncheck.py
 HDRS    = ps1/runtime/cpu.h ps1/tests/insn_check.h
 
@@ -38,6 +39,9 @@ $(OUT)/$(1)/insn_check: $(OUT)/$(1)/cases.h ps1/tests/insn_check.c ps1/tests/ins
 endef
 
 $(OUT)/core/%.o: runtime/%.c
+	@mkdir -p $(OUT)/core
+	$(CC) $(ORACLE_CFLAGS) -c -o $@ $<
+$(OUT)/core/%.o: $(ANTTOOLS)/util/%.c
 	@mkdir -p $(OUT)/core
 	$(CC) $(ORACLE_CFLAGS) -c -o $@ $<
 CORE_OBJS = $(foreach f,$(CORE),$(OUT)/core/$(notdir $(f:.c=.o)))
@@ -94,7 +98,8 @@ $(RUNNER): $(wildcard ps1/runtime/*.c ps1/runtime/*.h) ps1/ps1.mk
 	$(MAKE) -f ps1/ps1.mk PS1=ps1 BIN=ps1run BUILD=$(OUT)/run EXE= CC=$(CC) PY=$(PY)
 SDL3 = third_party/sdl3
 RT_LIBS = -lpthread -lm -lvulkan -L$(SDL3)/lib -lSDL3 -Wl,-rpath,$(abspath $(SDL3))/lib
-HW_SRC = $(foreach f,mem hw dma gpu gpu_sw gpu_vk video sio card cdrom xa mdec spu bios interp gte weak prof ovl no_program,ps1/runtime/$(f).c) runtime/pads.c
+HW_SRC = $(foreach f,mem hw dma gpu gpu_sw gpu_vk video sio card cdrom xa mdec spu bios interp gte weak prof ovl no_program,ps1/runtime/$(f).c) runtime/pads.c \
+         $(foreach f,vk/ant_vk vk/ant_vk_cache util/ant_png util/ant_path util/ant_wav,$(ANTTOOLS)/$(f).c)
 # the Vulkan renderer's shader headers for the unit-check builds
 SH_INC = $(OUT)/inc
 SH_H = $(foreach s,ps1_vert ps1_frag ps1_quad_vert ps1_write_frag ps1_disp_frag,$(SH_INC)/$(s).h)

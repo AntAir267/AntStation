@@ -27,6 +27,7 @@
 #include <time.h>
 #include "vk_ps1.h"
 #include "ant_vk.h"
+#include "ant_util.h"
 #include "ps1_vk_game.h"
 #include "ps1_vert.h"
 #include "ps1_frag.h"
@@ -196,9 +197,10 @@ static VkPipeline make_pipe(VkShaderModule vs, VkShaderModule fs, int kind, int 
    temporary file, synced and renamed over (a crash or two copies of a game at once never leave a broken cache) */
 static AntVkCache *cache_file;
 static void cache_load(void) {
-    const char *home = getenv("HOME");
-    snprintf(cache_path, sizeof cache_path, "%s/.local/share/%s/cache/ps1_pipelines.bin", home ? home : ".",
-             g_game.share_dir ? g_game.share_dir : "antstation-ps1");
+    char share[900];                             /* <the player's folder>/cache, as before the move to ant_dir */
+    if (!ant_dir(ANT_DIR_DATA, g_game.share_dir ? g_game.share_dir : "antstation-ps1", g_game.env_prefix, share, sizeof share))
+        snprintf(share, sizeof share, ".");
+    snprintf(cache_path, sizeof cache_path, "%s/cache/ps1_pipelines.bin", share);
     cache_file = ant_vk_cache_open(V->dev, &V->props, cache_path, vkGetDeviceProcAddr);
     if (!cache_file) { ps1_logf("gpu_vk: no pipeline cache\n"); exit(3); }
     pcache = ant_vk_cache_handle(cache_file);

@@ -14,8 +14,9 @@ ifeq ($(origin CC),default)
 CC = clang-20
 endif
 OUT     ?= work/python2/build
-CFLAGS  = -O2 -g -fno-strict-aliasing -fwrapv -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Iruntime -Ipython2/runtime -Itests -DSPU2_NO_SDL
-CORE    = runtime/iopcore.c runtime/iop_kernel.c runtime/iop_kernel_hw.c runtime/iop_kernel_libs.c runtime/iop_kernel_sif.c runtime/iop_kernel_cdvd.c runtime/spu2.c runtime/iofs.c
+ANTTOOLS ?= third_party/anttools
+CFLAGS  = -O2 -g -fno-strict-aliasing -fwrapv -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Iruntime -Ipython2/runtime -Itests -DSPU2_NO_SDL -I$(ANTTOOLS)/util
+CORE    = runtime/iopcore.c runtime/iop_kernel.c runtime/iop_kernel_hw.c runtime/iop_kernel_libs.c runtime/iop_kernel_sif.c runtime/iop_kernel_cdvd.c runtime/spu2.c runtime/iofs.c $(ANTTOOLS)/util/ant_wav.c $(ANTTOOLS)/util/ant_path.c
 HDRS    = $(wildcard runtime/*.h) $(wildcard python2/runtime/*.h)
 PY      ?= .venv/bin/python -I
 GENCFLAGS = -O1 -g -fno-strict-aliasing -fwrapv -w -Iruntime -Ipython2/runtime
