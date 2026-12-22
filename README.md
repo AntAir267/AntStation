@@ -6,7 +6,7 @@ on which each game builds. Started 2026-11-18 from Tokyo Xtreme Racer Zero's tra
 runtime (the PCSX2-checked ones), with The Fast and the Furious's additions merged in.
 Maintained in a private true copy; the public repository is an audited export of it.
 
-Games on it: fastfurious-native (F&F), txr0-native (TXR0).
+PS2 games on it: The Fast and the Furious (F&F), Tokyo Xtreme Racer Zero (TXR0).
 
 ## Layout
 
@@ -47,7 +47,7 @@ runtime/
   video.c/.h      SDL3 window + Vulkan swapchain presenter; --headless, --dump DIR (PNG frames); keyboard -> pad 0
   movie.c/.h      native PSS player (libavcodec MPEG-2 + PCM audio) a game hooks in place of libmpeg/IPU
   main.c          loads the ELF, starts the kernel
-third_party/sdl3  SDL3 build (from mclr-native; not in git)
+third_party/sdl3  SDL3 build (from the MCLR port; not in git)
 tests/insn_main.c harness for insntest.py
 tests/pads_test.c  controller checks (make -f tests/pads.mk check): late plug-in, unplug, silent pads, split
 tests/gs_test.c   software GS checks (105: swizzles, transfers, primitives, CLUT, display)
@@ -77,9 +77,9 @@ python2/tests/          python2.mk (unit tests on synthetic data), check.sh (far
 
 ## Pinning (2026-11-23)
 Each game pins its own toolkit version: a git submodule at third_party/antstation (URL
-git@github.com:AntAir267/AntStation-Toolkit.git) checked out at a tag, `PS2BOX ?= third_party/antstation` in
-its Makefile, SDL3/.venv pointed at a local build. A chat changing toolkit code builds against the live folder
-(`make PS2BOX=<path to the toolkit checkout>`) until the change is tagged, then moves its pin. Release notes
+https://github.com/AntAir267/AntStation.git) checked out at a tag, `PS2BOX ?= third_party/antstation` in
+its Makefile, SDL3/.venv pointed at a local build. To change toolkit code, build against the live folder
+(`make PS2BOX=<path to the toolkit checkout>`) until the change is tagged, then move the pin. Release notes
 say "Regenerate: yes/no".
 
 Since the AntTools vk move (after v0.7.0), the toolkit builds AntTools' Vulkan bring-up, pipeline cache and PNG writer from its own
@@ -88,6 +88,10 @@ submodule, third_party/anttools. **A game moving to that release runs one more c
 without it, make stops with "AntTools isn't checked out at .../third_party/anttools".
 A game that shows nothing new for 20 s says so on stderr (`[HANG] no flip for N s`, runtime/hang.c; PS2, PSP and PS1; it only
 reports). `ANTSTATION_HANG=N` sets the seconds, 0 turns it off; `ANTSTATION_HANG_TEST=N` stops the game after N s to test a check.
+
+`PS2_GS=vk` draws the PS2's graphics on the GPU with Vulkan compute instead of the CPU, and `PS2_GS=check` runs both and compares GS
+memory; `PS2_GS=soft` (the CPU) is the default. New and experimental: runtime/GSVK.md. PS2 builds need `glslangValidator` for its
+shaders. Its checks: `make -f tests/gsvk.mk check` (needs a GPU with 64-bit shader maths).
 
 Vulkan switches for the window (runtime/video.c): `PS2_VK_VALIDATE=1` (the validation layer; the old
 `TXR0_VK_VALIDATE` still works), `PS2_VK_DEVICE=<part of the name>` (pick the GPU).
@@ -111,22 +115,4 @@ Vulkan switches for the window (runtime/video.c): `PS2_VK_VALIDATE=1` (the valid
 ```
 `make` regenerates `gen/` when eec.py or config/ changes, then builds `build/<BIN>`.
 Game files stay in `~/.local/share/<game>/` (disc/ with the ELF, the .iso, memcard/).
-Python: `.venv` has rabbitizer 1.16.2 (copied from txr0-native's venv, no download).
-
-## Who writes what (two chats share this folder)
-
-| Area | Owner |
-| --- | --- |
-| tools/eec.py, ee.h, kernel, SIF/IOP core, DMA, VIF1, VU1 | F&F chat |
-| movies (movie.c), presenter (video.c), GS renderer (gs/) | TXR0 chat |
-| each game's game/ and config/ | that game's chat |
-
-Two chats never edit the same file at once: change a file the other side owns only after telling
-it. Each fix to shared code gets a line in the ports' shared FIXES.md.
-
-## Decisions
-
-Recorded in the games' DESIGN.md files until this toolkit has its own: translator and runtime in
-txr0-native/DESIGN.md (instruction check, float mode, SIF/IOP HLE, IRQ checks at back-edges);
-libkernel patches, the syscall table in guest memory, eret, MAC flags, vtable and gap discovery
-in fastfurious-native/DESIGN.md.
+Python: `.venv` has rabbitizer 1.16.2 (from pip).

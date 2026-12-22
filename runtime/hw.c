@@ -10,7 +10,7 @@
 int vif_reg_read(u32 phys, u32 *out);
 u32 gif_read_local(u8 *dst, u32 qwc);
 
-/* GS privileged registers (0x12000000-0x12001fff): the GS chat's gs code takes them over with
+/* GS privileged registers (0x12000000-0x12001fff): the GS side's gs code takes them over with
    strong gs_priv_read/gs_priv_write (CSR events, IMR, SIGLBLID); until then, a register file. */
 static u8 gs_regs[0x2000];
 __attribute__((weak)) u64 gs_priv_read(u32 a) { u64 v = 0; memcpy(&v, gs_regs + (a & 0x1ff8), 8); return v; }

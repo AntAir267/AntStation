@@ -1,5 +1,5 @@
 /* PS1 layer: the picture, the window and input. Our own code; the Vulkan presenter and the PNG writer follow the
-   PS2 layer's runtime/video.c (which follows mclr-native's vk.c, public domain).
+   PS2 layer's runtime/video.c (which follows the MCLR port's vk.c, public domain).
 
    Every field the display area of VRAM (GP1's start, ranges and depth: gpu_display) becomes an RGBA picture
    (15-bit colour scaled to 8 bits as c << 3 | c >> 2; 24-bit read as bytes), shown in the window (scaled to

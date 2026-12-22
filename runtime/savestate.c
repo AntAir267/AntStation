@@ -1,4 +1,4 @@
-/* Guest save states: the chunked file format (savestate.h). AntStation chat, 2026-11-25. */
+/* Guest save states: the chunked file format (savestate.h). 2026-11-25. */
 #include "savestate.h"
 #include <stdio.h>
 #include <stdlib.h>

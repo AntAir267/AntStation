@@ -21,7 +21,7 @@ for p in "${parts[@]}"; do
       grep -E "error|warning" work/python2/out/runtime.log | head -20; [ $r -ne 0 ] && st=1; continue ;;
     *) echo "unknown part $p"; exit 2 ;;
   esac
-  make -f $mk check -j"${T7_JOBS:-4}" > work/python2/out/$p.log 2>&1; r=$?
+  make -f $mk check -j"${JOBS:-$(nproc)}" > work/python2/out/$p.log 2>&1; r=$?
   echo "== $p: exit $r"; grep -E "checks|FAIL|error|mutation" work/python2/out/$p.log | tail -20
   [ $r -ne 0 ] && st=1
 done

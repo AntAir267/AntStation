@@ -11,10 +11,11 @@ CC = clang-20
 endif
 PY      ?= .venv/bin/python
 OUT     ?= work/ps1/check
-# the player's AC3 discs: by default the AC3 port's copy beside this toolkit
-AC3_DISC ?= $(abspath $(CURDIR)/../ac3-electrosphere/disc/english/ac3-lwt-disc1.bin)
+# the player's own AC3 discs: AC3_DISC=... AC3_DISC2=..., or set in tests/local.mk (this PC's paths; not in git's public copy)
+-include tests/local.mk
+AC3_DISC ?= ac3-disc1.bin
 AC3_SHA = 15cf074d0a5c4f52c7bb5502d68a30836d2222f674f5ca342778fe21b3154e16
-JOBS    ?= $(or $(T7_JOBS),4)
+JOBS    ?= 4
 WARN    = -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-unused-label
 ANTTOOLS ?= third_party/anttools
 ORACLE_CFLAGS = -I$(ANTTOOLS)/util -O2 -g -fno-strict-aliasing -fwrapv $(WARN) -Iruntime -Itests -DSPU2_NO_SDL
@@ -114,7 +115,7 @@ $(OUT)/hw/hw_test: ps1/tests/hw_test.c $(wildcard ps1/runtime/*.c ps1/runtime/*.
 	$(CC) $(GEN_CFLAGS) -I$(SDL3)/include -I$(SH_INC) -Dmain=ps1_main -o $@.o -c ps1/runtime/main.c
 	$(CC) $(GEN_CFLAGS) -I$(SDL3)/include -I$(SH_INC) -o $@ ps1/tests/hw_test.c $(HW_SRC) $@.o $(RT_LIBS)
 hw-check: $(OUT)/hw/hw_test
-	$(OUT)/hw/hw_test
+	$(OUT)/hw/hw_test $(OUT)/hw
 
 # ps1-tests programs: clang for mips1 (no delay-slot filler, a nop after each load), ld.lld, our crt0 and BIOS stubs
 MCC = $(CC) --target=mipsel-unknown-none-elf -march=mips1 -mabi=32 -mno-abicalls -fno-pic -G0 -msoft-float \
@@ -141,7 +142,7 @@ ps1tests: $(RUNNER) $(T_OUT)/gte-test-all/gte-test-all.exe $(T_OUT)/otc-test/otc
 	bash ps1/tests/sdk/run_tests.sh $(RUNNER) $(T_OUT) $(PS1TESTS)
 
 # AC3 booted headless: ACE3.BIN translated and built into a runner, both discs given; nothing leaves work/ps1
-AC3_DISC2 ?= $(abspath $(CURDIR)/../ac3-electrosphere/disc/english/ac3-lwt-disc2.bin)
+AC3_DISC2 ?= ac3-disc2.bin
 AC3_FRAMES ?= 1800
 AC3_B = $(OUT)/ac3boot
 $(AC3_B)/ac3: $(OUT)/ac3/ACE3.BIN $(wildcard ps1/runtime/*.c ps1/runtime/*.h) ps1/tools/psxc.py

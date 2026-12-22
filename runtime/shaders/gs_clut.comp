@@ -1,0 +1,24 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+/* CLUT load (gs_mem.c gs_load_clut, after the CPU's CLD decision): the entries into the 512 x
+   16-bit CLUT buffer. One invocation (at most 256 entries). */
+layout(local_size_x = 1) in;
+#include "gs_common.glsl"
+layout(push_constant) uniform PC { uint cbp, cpsm, csm, csa, eight, texclut; } pc;
+void put_clut(uint k, uint v) { k &= 511u; uint sh = (k & 1u) * 16u; clut[k >> 1] = (clut[k >> 1] & ~(0xffffu << sh)) | ((v & 0xffffu) << sh); }
+void main() {
+    bool eight = pc.eight != 0u;
+    uint entries = eight ? 256u : 16u;
+    bool c32 = pc.cpsm == PSMCT32 || pc.cpsm == PSMCT24;
+    uint rpsm = c32 ? PSMCT32 : pc.cpsm == PSMCT16S ? PSMCT16S : PSMCT16;
+    uint base = eight ? 0u : c32 ? (pc.csa & 15u) * 16u : pc.csa * 16u;
+    for (uint i = 0u; i < entries; i++) {
+        uint x, y, bw = 1u;
+        if (pc.csm != 0u) { bw = pc.texclut & 0x3fu; x = ((pc.texclut >> 6) & 0x3fu) * 16u + i; y = (pc.texclut >> 12) & 0x3ffu; }
+        else if (eight) { uint j = (i & ~0x18u) | ((i & 0x08u) << 1) | ((i & 0x10u) >> 1); x = j & 15u; y = j >> 4; }
+        else { x = i & 7u; y = i >> 3; }
+        uint c = read_pixel(rpsm, pc.cbp, bw, x, y);
+        if (c32) { uint slot = (base + i) & 255u; put_clut(slot, c); put_clut(256u + slot, c >> 16); }
+        else put_clut(base + i, c);
+    }
+}

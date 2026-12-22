@@ -1,8 +1,8 @@
 # AntStation Toolkit: PS1 layer, design (Stage 1 approved 2026-11-25; Stages 2-6 built)
 
-A PS1 layer was approved on 2026-11-24, proven on an Ace Combat 3 port (ac3-electrosphere). This file is
-the plan; Stage 1 (this commit) is the plan, the R3000 translator and its instruction check. Owner: the AntStation
-chat. Status markers as in CLAUDE-RULES: [verified] with the evidence, [guess] otherwise.
+A PS1 layer was approved on 2026-11-24, proven on an Ace Combat 3 port ("the AC3 port" below). This file is
+the plan; Stage 1 (this commit) is the plan, the R3000 translator and its instruction check. Status
+markers: [verified] with the evidence, [guess] otherwise.
 
 ## Layout (as PSP's: tools/ + runtime/ + a .mk a game includes)
 
@@ -20,7 +20,7 @@ ps1/runtime/            main, memory map, bios*.c, irq/timers/dma, interp.c, gte
 tests/games/ac3/        AC3 built out of tree, the proof (as tests/games/mclr)                         [Stage 6]
 ```
 
-## What AC3 needs (read from ac3-electrosphere and its owner's notes; nothing copied)
+## What AC3 needs (read from the AC3 port and its owner's notes; nothing copied)
 
 - **Program**: the boot file SLPS_020.20 is only a loader; the game is **ACE3.BIN**, a PS-X EXE: load 0x80010000,
   0xad000 bytes, entry 0x8002572c, header gp 0 (crt0 sets gp = 0x800BCB74 [AC3 owner]), stack 0x801ffff0
@@ -192,7 +192,7 @@ programs' published results (downloads listed below, need the maintainer's yes).
 ## The instruction check (Stage 1)
 
 `make -f ps1/tests/ps1.mk check` (synthetic) and `check-ac3` (plus ACE3.BIN's own words, extracted from the disc
-inside the job; T7/the AMD laptop). Each case is a small function in a test image, run from 64 register states (edge and
+inside the job; the NVIDIA PC/the AMD laptop). Each case is a small function in a test image, run from 64 register states (edge and
 random values, equal-register and zero variants for branches and ALU, memory operands rebased onto a 4 KB buffer at
 every allowed alignment) through the translated C and through the oracle; all 31 registers, HI/LO, COP0, the 64
 GTE registers and the buffer must match. Cases: every MIPS I form (shifts at 0/1/15/31, r0 as source and
@@ -214,7 +214,7 @@ behaviour (not independent: a shared misreading would pass); GTE maths not cover
 exceptions (overflow, address error, break/syscall) and no timing; COP0 beyond SR/Cause/EPC is plain storage. A
 hardware-measured test (CPU test programs with results from a console) is the independent check still missing.
 
-**Results** [verified: T7 runs 2026-11-24, work/t7/20261124-192*]: synthetic 1,324 cases x 64 states, 0 failed;
+**Results** [verified: NVIDIA runs 2026-11-24, run 20261124-192*]: synthetic 1,324 cases x 64 states, 0 failed;
 with ACE3.BIN's 606 distinct words over 67 mnemonics, 1,930 cases x 64 states, 0 failed; ACE3.BIN's full
 translation compiles. Mutations (ps1/tests/mutate.sh, each in a scratch copy) are caught: no load delay in the
 translator 158 cases fail; immediate loads in the oracle 158; no lwl/lwr merge with the pending value 9; wrong DIV
@@ -233,7 +233,7 @@ VPADS or a reader for AC3I recordings, 24 bytes per field, written from the form
 - VRAM snapshots at fixed fields (their --capture-every and tools/play/vram_png.py on their side, our VRAM dump on
   ours): the same frames, with differences only where the rasterisers differ (counted, shown);
 - game state: RAM checksums of the game's own state at fixed fields equal; then the same route at the maintainer's settings.
-Then AC3's chat moves to the toolkit (its own submodule pin), as MCLA did.
+Then the AC3 port moves to the toolkit (its own submodule pin), as MCLA did.
 
 ## What stays AC3's (game code, not the toolkit)
 
@@ -265,7 +265,7 @@ No PS1 BIOS image is wanted or needed.
 
 ## Stage 2 (2026-11-24): the runtime, built as approved
 
-### What was built [verified: the NVIDIA build PC runs named below, work/t7/20261124-2*]
+### What was built [verified: the NVIDIA build PC runs named below, run 20261124-2*]
 
 ps1/runtime (about 3,000 lines with Stage 1's cpu.h): **main.c** (options, boot from SYSTEM.CNF, program table
 arming, stats), **mem.c** (memory map; MDEC/SIO stubs), **hw.c** (scheduler, I_STAT/I_MASK, COP0, root counters,
@@ -377,7 +377,7 @@ expected numbers are used in hw_test instead (hblanks per field, dot clock).
   times out once ("CD timeout: CD_cw:(CdlNop) Sync=NoIntr, Ready=NoIntr") and its retry works [guess: the first
   response's timing or the IRQ path before its CD handler is in; to look at in Stage 3/4].
 
-### Tiers (CLAUDE-RULES "Tiered checks")
+### Tiers
 
 Per change: `check` + `hw-check` (seconds) and `gte-check` when gte.c changes, `ac3-boot AC3_FRAMES=1800` (about
 3 minutes with the build) when the runtime changes. Before a release or the AC3 move: all of them plus `check-ac3`
@@ -390,7 +390,7 @@ memory cards; then MDEC/SPU/XA in Stage 4, which is where AC3's boot currently s
 
 ## Stage 3 (2026-11-24): the software GPU, the picture, pads and memory cards
 
-### What was built [verified: T7 runs work/t7/20261124-220323-257, -221835-682, -221943-582]
+### What was built [verified: NVIDIA runs 20261124-220323-257, -221835-682, -221943-582]
 
 About 2,200 lines, all our own code: **gpu.c** (rewritten around Stage 2's parser: the E1-E6 drawing state and
 GPUSTAT rules, GP1(09) "allow texture disable", the display ranges, polylines walked vertex by vertex, drawing
@@ -460,7 +460,7 @@ animated-triangle, version-detect (need psn00bsdk's libraries or a pad).
 
 **AC3 on the reference route** (ac3-route: headless, a virtual pad from field 1, Start held 6 fields every 120
 from field 300, 3,600 fields, frames every 60 fields) [verified: run -221943-582, frames in
-work/t7/20261124-221943-582/work/ps1/check/ac3boot/frames/]: the loader's screens, then ACE3.BIN: "PRODUCED BY
+run 20261124-221943-582/work/ps1/check/ac3boot/frames/]: the loader's screens, then ACE3.BIN: "PRODUCED BY
 namco" (field_001080-001320), the AC3 title (field_001740), "Select a menu: New Account / Download / re-Open"
 (001800-001920), the account-name keyboard with "Nemo" (001980), the name confirmation YES/NO (002040-002100),
 the difficulty menu (002160-002220), "Check the settings?" (002280), sound settings (002400), TV brightness
@@ -486,7 +486,7 @@ The MDEC (Stage 4): AC3's first STR movie, right after the account is saved, sta
 
 ## Stage 4 (2026-11-24): MDEC, the SPU on spu2.c's voices, XA audio, sound out
 
-### What was built [verified: T7 runs work/t7/20261124-222208-489 and -222340-147]
+### What was built [verified: NVIDIA runs 20261124-222208-489 and -222340-147]
 
 About 850 lines: **mdec.c** (port of RecompOne's Mdec.cs, MIT: commands, run-length decode, quantisation, IDCT,
 YUV->RGB 15/24-bit and mono, status; header and NOTICE entry), **spu.c** (rewritten: the PS1 register map and
@@ -529,7 +529,7 @@ IRQ9 from the capture buffer at IRQA 0 and its clear, CD audio at half CD volume
 ps1-tests has no SPU or MDEC program (its common/mdec has tables only): none to run.
 
 **AC3 on the reference route, 12,000 fields (200 s)** [verified: run -222208-489, frames in
-work/t7/20261124-222208-489/work/ps1/check/ac3boot/frames/]:
+run 20261124-222208-489/work/ps1/check/ac3boot/frames/]:
 - the opening STR movie plays after the account is saved (field_003480-003600: the dark night scene), then the
   briefing (DATA SWALLOW screens) with its STR video windows: clouds (field_004080), the NVS newscaster
   (field_004380), Rena Hirose (field_004500), with their text; then "CONNECTED" (field_005760), the aircraft
@@ -655,7 +655,7 @@ and patches its one frustum caller (ra 0x8005F950) in its config, as its owner's
 **Final runs** [verified: the AMD laptop, the final code: run 20261125-005320-597 on its NVIDIA RTX 5070 with the validation
 layer, run 20261125-005548-920 on its RDNA 3.5 laptop GPU (RADV); the NVIDIA build PC was busy at the end, so the NVIDIA run
 is the AMD laptop's]:
-- **Validation layer: no messages** (gpu-tests-vk and the whole AC3 route). The first T7 run had three (the depth
+- **Validation layer: no messages** (gpu-tests-vk and the whole AC3 route). The first NVIDIA run had three (the depth
   image lacked TRANSFER_DST for its first clear; fixed).
 - **Blend probe at start**: AMD 0 wrong of 4 x 1,024 F x B pairs; NVIDIA 153 wrong in B/2+F/2 (e.g. F 1, B 1 gives 0,
   not 1: its 5-bit blend rounding defeats the factor trick, which RADV gets right), so on NVIDIA that mode is drawn
@@ -707,7 +707,7 @@ AMD, plus Stages 1-4's list. `ac3-prof` for pacing questions.
 
 ## Stage 6 (2026-11-25): AC3 out of tree, overlays translated, the XA fix, the proof
 
-### What was built [verified: the AMD laptop runs work/t7/20261125-0150* and -0155*, named below]
+### What was built [verified: the AMD laptop runs 20261125-0150* and -0155*, named below]
 
 **tests/games/ac3** (README.md there: files, run, the move): Makefile on ps1.mk (ACE3.BIN cut from the player's disc 1
 and checked by SHA-256; `make ovl` cuts the overlays), config/patches.py (two hooks), config/overlays.txt, game/ (about
@@ -788,7 +788,7 @@ sends CdlNop without setting it, so the first command never raised its interrupt
 ("CD timeout: CD_cw:(CdlNop)", the Stage 2 note): 963 fields at ACE3.BIN's start, 1 timeout in the loader. With 1Fh:
 no timeout, the first read at field 16 (was 963) [verified: CD register trace, run -013238].
 
-### The proof against AC3's own build (ac3-electrosphere 5318d73) [verified: runs 20261125-015508, -020112, -020424]
+### The proof against AC3's own build (the AC3 port 5318d73) [verified: runs 20261125-015508, -020112, -020424]
 
 Reference: 5318d73's git archive (plus its glslc) built unchanged on the worker with its CMake (LWT variant, gcc,
 Release; its recomp/main/ac3_funcs.h include served by the LWT folder: a link, no edit), its plain `ac3` (the
@@ -854,9 +854,9 @@ The maintainer's decision 2026-11-27 ("Rebuild effects first"): before AC3 moves
 learned; no code or shaders taken) is rebuilt as our own code: toolkit hooks (ps1/runtime/ps1_vk_game.h) and AC3 game
 code (tests/games/ac3/game/ac3_vk.c, ac3_fx.c, ac3_far.c, ac3_world.c, shaders/).
 
-### What theirs draws (reference frames) [verified: T7 runs, kept in work/ac3/enhref-5318d73]
+### What theirs draws (reference frames) [verified: NVIDIA runs, kept in work/ac3/enhref-5318d73]
 
-tests/games/ac3/enhref.sh builds ac3-electrosphere 5318d73 unchanged (refrun.sh's build) and runs its ac3_enhanced on
+tests/games/ac3/enhref.sh builds the AC3 port 5318d73 unchanged (refrun.sh's build) and runs its ac3_enhanced on
 the measure route (ac3i.py: Start every 120 fields from 300 to 4,500, then none) in a virtual KWin window (1280 x 720,
 render scale 2, frame limit off), screenshots every 300 fields from 5,100 to 8,700, one run per settings variant: off
 (world_fx 0, widescreen 1), base (world_fx alone), each feature alone (world_fx + it), all (their defaults), and all but
@@ -880,7 +880,7 @@ frames (the route flies mission 1 over the city and the bay):
 ### Toolkit hooks (v0.6.1 candidate): ps1/runtime/ps1_vk_game.h, as PSP's vk_game.h
 
 All in gpu_vk.c (Vulkan renderer), each default (weak.c) a no-op, so a game without them draws exactly as v0.6.0
-[verified: T7 RTX 4070 run 20261127-140907-845, with the validation layer, on the final tree].
+[verified: RTX 4070 run 20261127-140907-845, with the validation layer, on the final tree].
 - `game_vk_draw(Ps1Draw *)`: every polygon, rectangle and line before it reaches VRAM, with float vertices, per vertex
   whether it is a GTE projection (`gte`), its SZ and its exact screen position (`sx, sy`: the precision option's table,
   kept while `ps1_gte_track` is set, as for precision), texture page and CLUT. Returns KEEP, SKIP, or LATE; may move
@@ -906,7 +906,7 @@ All in gpu_vk.c (Vulkan renderer), each default (weak.c) a no-op, so a game with
   capture fields identical, final VRAM identical, validation layer 0 messages**, as v0.6.0; hw-check 84/84, gte-check
   1,150/1,150, av-check 13/13; check.sh menu as before (three tabs now). The AMD run is still to do (the AMD laptop offline).
 
-### AC3's world effects (step 3): tests/games/ac3/game, our own design [verified: T7 runs named below]
+### AC3's world effects (step 3): tests/games/ac3/game, our own design [verified: NVIDIA runs named below]
 
 Settings rows (the Effects tab of AC3's menu, the AC3 port's ini keys, each 0 = the original; all default 0 until
 timed on the RDNA 3.5 laptop GPU): world_fx (the group; alone it is the post pass), far_terrain, atmosphere, sun, clouds, ocean,
@@ -930,7 +930,7 @@ game_vk_draw: exact positions and SZ; a split polygon's own vertices take its GT
 a D32 depth (32 / SZ) and a material image (sea or not); far terrain into the copy and that depth; the world pass
 (shaders/ac3_world.frag) from the copy into the picture; then the post pass. Each feature against the AC3 port's
 (side-by-sides, ours left at field F + 420, theirs right at F: our build runs 7 s behind on this route, Stage 6; in
-work/ac3/sbs/, T7 run 20261127-1404, render scale 2, 16:9):
+work/ac3/sbs/, NVIDIA run 20261127-1404, render scale 2, 16:9):
 
 | feature | ours | theirs | side-by-side | GPU (4070, 640x480) |
 | --- | --- | --- | --- | --- |
@@ -945,7 +945,7 @@ work/ac3/sbs/, T7 run 20261127-1404, render scale 2, 16:9):
 | sun | disc and glow in the sky, glints on the sea | the same | sun_7200 (the sun is never in view on the route: nothing to compare) | +0.00 |
 | all | | | all_6600, all_8100 | 0.33 ms average, 0.36 at most |
 
-Checks of the final tree (run 20261127-140907-845, T7 NVIDIA, validation layer on): effects off identical as
+Checks of the final tree (run 20261127-140907-845, NVIDIA, validation layer on): effects off identical as
 above; an all-effects run to field 7,800: **0 validation messages**; 0 warnings in game/.
 
 RDNA 3.5 laptop GPU timings (the AMD laptop, whole-PC run 20261127-153454-229, its logs since deleted: the numbers here are its record; RADV, render scale 4: the AC3 port's own default, the
@@ -993,7 +993,7 @@ the cloud shapes now match; the horizon band has less cover than theirs (26 % ag
 alone move the sky there more (part of it their haze at the horizon).
 
 AMD check (the AMD laptop's Radeon, run 20261127-152743-007): effects off 21 of 21 identical, validation 0; all-on frames
-as on NVIDIA. Final NVIDIA check after the last cloud work (T7, validation layer, run 20261130-091507-339): effects off
+as on NVIDIA. Final NVIDIA check after the last cloud work (validation layer, run 20261130-091507-339): effects off
 21 of 21 identical, final VRAM identical, 0 validation messages; all effects to field 7,800: 0 messages.
 
 Still to do: far terrain's sea tiles get no ocean shading (they aren't in the material image); trees (theirs

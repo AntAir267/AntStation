@@ -48,7 +48,7 @@ static const char *dev_lower(const char *p) {
 static int iso_find(const char *p, u32 *lba, u32 *bytes);
 static int iso_found_dir;   /* the last iso_find match is a directory (the root for an empty name) */
 /* The game's archives, as it names them when it stats them: the runtime never needs to know their names. An open handle on the
-   disc image, with where the i-th one sits in it, for the runtime's own reads of game data (mclr-native: MC3 glow reads its archive). */
+   disc image, with where the i-th one sits in it, for the runtime's own reads of game data (the MCLR port: MC3 glow reads its archive). */
 static char g_archives[4][128]; static int g_narchives;
 int io_archive(int i, s64 *base, s64 *size) {
     u32 lba, bytes;
@@ -310,7 +310,7 @@ void hle_sceIoDevctl(CPU *c) {
     }
 }
 
-/* ---- added for Rock Band Unplugged (rbu-native): directories, removal, ioctl, plain WaitAsync */
+/* ---- added for Rock Band Unplugged (the RBU port): directories, removal, ioctl, plain WaitAsync */
 void hle_sceIoWaitAsync(CPU *c) { async_finish(c); }
 /* ScePspDateTime at o: year, month, day, hour, minute, second (u16 each), microsecond (u32); the host's time in UTC
    (as psprecomp 679fdc0's stat_date; our own code). Left zero if the time doesn't convert. */
@@ -352,7 +352,7 @@ void hle_sceIoDread(CPU *c) {
     if (i >= MAX_DIR || !dirs[i].d) { V0 = 0x80020323; return; }
     struct dirent *e;
     /* A UMD listing has no "." or "..": Burnout Legends walks disc0:/ recursively into every directory entry
-       without checking for them [verified by its chat: disassembly at 0x08a43710], so the host's would send it
+       without checking for them [verified by its port: disassembly at 0x08a43710], so the host's would send it
        down disc0:/./././ until no handle is left. The memory stick keeps the host's listing. */
     do e = readdir(dirs[i].d);
     while (e && dirs[i].disc && (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")));

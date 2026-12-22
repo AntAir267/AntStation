@@ -202,7 +202,7 @@ static void events_poll(void) {
     u64 now = k_now();
     wake_timeouts(now);
     /* A game running faster than the PSP (MCLR's 120 Hz races): a frame running over its tick would miss it and wait a whole extra one,
-       so the tick waits for it, up to a 60 Hz frame, while game_tick_deferrable() says so (default never) (from mclr-native 1b82c92, f045e81) */
+       so the tick waits for it, up to a 60 Hz frame, while game_tick_deferrable() says so (default never) (from the MCLR port 1b82c92, f045e81) */
     while (now >= next_vblank) {
         { if (now < last_tick + 16683 && game_tick_deferrable()) {
               int waiting = 0;
@@ -812,7 +812,7 @@ void hle_sceKernelQueryModuleInfo(CPU *c) {
 void hle_sceKernelPowerLock(CPU *c) { V0 = 0; }
 void hle_sceKernelPowerUnlock(CPU *c) { V0 = 0; }
 
-/* ---- added for Rock Band Unplugged (rbu-native): event flag, thread queries, message pipes, odds and ends */
+/* ---- added for Rock Band Unplugged (the RBU port): event flag, thread queries, message pipes, odds and ends */
 void hle_sceKernelWaitEventFlagCB(CPU *c) { event_wait(c, 1); }
 void hle_sceKernelClearEventFlag(CPU *c) {
     Event *e = obj_get(A0, O_EVENT);

@@ -1,5 +1,5 @@
 /* PS2 controllers: every connected controller, merged or one per player (pads.h). Follows the PSP
-   layer's input (psp/runtime/disp.c) and GAME-GOALS.md; our own code. AntStation chat, 2026-11-18.
+   layer's input (psp/runtime/disp.c) and GAME-GOALS.md; our own code. 2026-11-18.
 
    Devices are found by listing SDL's gamepads each VBLANK, so a pad plugged in before or after start,
    or swapped, is picked up without depending on whose event loop sees SDL's added/removed events.

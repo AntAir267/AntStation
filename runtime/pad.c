@@ -6,7 +6,7 @@
    in EE memory (two 128-byte frames) that the IOP rewrites every frame; libpad reads the frame
    with the higher frame counter. The frame is what the disc's own PADMAN.IRX builds for a
    configured DualShock 2 in analog mode [verified 2026-11-18: F&F's PADMAN.IRX frame builder and
-   both games' libpads (3000 and 2130) read the same offsets; fastfurious-native/work/pad/PAD.md]. */
+   both games' libpads (3000 and 2130) read the same offsets; the F&F port's work/pad/PAD.md]. */
 #include <string.h>
 #include "kernel.h"
 #include "iop.h"

@@ -8,7 +8,7 @@
      hdd    the player's unpacked partitions, one folder per partition named as on the disk
    The player's two folders are never written. A write goes to the save copy: an existing file is copied there
    first (copy-on-write). Writes are allowed only in the `_tmp` partition and below `__common/<mcode>/nvram` and
-   `__common/<mcode>/raw` [verified: td3-native, the game's save is raw/gamedata.xml]; anything else answers
+   `__common/<mcode>/raw` [verified: the TD3 port, the game's save is raw/gamedata.xml]; anything else answers
    EACCES and is logged. A removed or renamed file that only a lower root holds is hidden by a line in
    <save>/.hddfs-removed (lower roots are never touched).
 

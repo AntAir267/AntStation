@@ -698,7 +698,7 @@ static void draw(u32 prim, u32 count) {
     for (int i = 0; i < 3; i++) { u->vp_scale[i] = f24(R[0x42 + i]); u->vp_center[i] = f24(R[0x45 + i]); }
     /* Depth is scale x z/w + centre over 65535, and near 1 those two all but cancel: done in the shader's floats, far objects came out
        within rounding of each other (about 1.5 m at 1500 m [computed]) and drew in the wrong order. So the cancelling is done here, in
-       double: depth x w = a z + b, in view space. (From mclr-native 546689b.) */
+       double: depth x w = a z + b, in view space. (From the MCLR port 546689b.) */
     { double S = u->vp_scale[2], C = u->vp_center[2];
       u->vp_scale[3] = (float)((S * m_proj[10] + C * m_proj[11]) / 65535.0);
       u->vp_center[3] = (float)((S * m_proj[14] + C * m_proj[15]) / 65535.0); }
@@ -976,7 +976,7 @@ double t_list, t_pres, t_sync, t_fence;   /* --perf: milliseconds on the GE thre
 double t_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6; }
 /* ---- API */
 static u32 list_id;
-/* The GE's own thread, as on the PSP, where it runs apart from the CPU (from mclr-native 54220a5, where races use it): the game hands over
+/* The GE's own thread, as on the PSP, where it runs apart from the CPU (from the MCLR port 54220a5, where races use it): the game hands over
    each finished list and carries on building the next; sceGeDrawSync waits for the lists. Only while game_ge_async() says so (default never):
    everywhere else lists run on the game's thread and the queue is empty. Anything else that touches Vulkan from the game's thread calls
    ge_sync() first. Finish fires on hand-over; signals wait for the next sync. A game keeps its own per-list state through game_ge_snap/apply. */

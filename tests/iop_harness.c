@@ -2,12 +2,12 @@
    IOP core, reports what they import that the HLE doesn't provide and the RPC servers they register, then
    (optionally) replays RPC calls captured from the game against those servers and writes the SPU2's output.
 
-   Usage: iop_harness [--ff] [--iso PATH] [--irx-dir DIR] [--modules A,B,..] [--capture FILE | --eecap FILE --alloc-base HEX]
+   Usage: iop_harness [--ff] --iso PATH [--irx-dir DIR] [--modules A,B,..] [--capture FILE | --eecap FILE --alloc-base HEX]
                       [--wav FILE] [--tail SECONDS] [--log FILE]
-   Defaults are Tokyo Xtreme Racer Zero's: its ISO in ~/.local/share/txr0-native, LIBSD,MODMIDI,MODHSYN,GNKSOUND
+   --iso is your own disc image. The other defaults are Tokyo Xtreme Racer Zero's: LIBSD,MODMIDI,MODHSYN,GNKSOUND
    (the game's load order), read in place from \IRX\ on the disc.
-   --ff is The Fast and the Furious: its ISO in ~/.local/share/fastfurious-native, LIBSD,IOPMAIN from \MODULES\;
-   it also fails unless IOPMAIN registers its RPC server 0x12345 [verified: SPEC.md of fastfurious-native]. Its
+   --ff is The Fast and the Furious: LIBSD,IOPMAIN from \MODULES\;
+   it also fails unless IOPMAIN registers its RPC server 0x12345 [verified: SPEC.md of the F&F port]. Its
    start routine waits for the EE to set sreg 31 (its receive ring): the harness sends that SET_SREG when the load
    comes back with the start still running.
    Exit 3: the disc image is not on this PC.
@@ -133,19 +133,16 @@ static int call(Bound *b, u32 fn, const u8 *data, u32 size, u32 recv_size, u32 *
 }
 
 int main(int argc, char **argv) {
-    const char *home = getenv("HOME");
-    char iso[1024];
-    snprintf(iso, sizeof iso, "%s/.local/share/txr0-native/Tokyo Xtreme Racer - Zero (USA).iso", home);
+    char iso[1024] = "";
     const char *eecap = NULL;
     const char *mods = "LIBSD,MODMIDI,MODHSYN,GNKSOUND", *capture = NULL, *wavp = NULL, *logp = NULL;
     const char *irx_dir = "IRX";
     u32 expect_sid = 0;
     int ee_sreg_idx = -1;                  /* --ff: the EE sets IOP sreg 31 = 0x5fd8c0, its receive ring [verified: */
-    u32 ee_sreg_val = 0;                   /* fastfurious-native work/iopmain/SPEC.md, gen/f_001.c 0x1165a0] */
+    u32 ee_sreg_val = 0;                   /* the F&F port's work/iopmain/SPEC.md, gen/f_001.c 0x1165a0] */
     double tail = 5.0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--ff")) {
-            snprintf(iso, sizeof iso, "%s/.local/share/fastfurious-native/Fast and the Furious, The (USA).iso", home);
             mods = "LIBSD,IOPMAIN"; irx_dir = "MODULES"; expect_sid = 0x12345u;
             ee_sreg_idx = 31; ee_sreg_val = 0x005FD8C0u;
         }
@@ -159,6 +156,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--eecap") && i + 1 < argc) eecap = argv[++i];
         else if (!strcmp(argv[i], "--alloc-base") && i + 1 < argc) stub_alloc_ptr = (u32)strtoul(argv[++i], NULL, 16);
     }
+    if (!iso[0]) { printf("give the game's disc image: --iso PATH\n"); return 2; }
     if (logp) stub_log = fopen(logp, "w");
     if (wavp) setenv("PS2_SPU2_WAV", wavp, 1);
     if (eecap) stand_in = 0;

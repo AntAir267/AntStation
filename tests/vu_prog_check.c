@@ -173,6 +173,7 @@ int main(int argc, char **argv) {
         }
         printf("%s: %d runs match, %d differ\n", name, ok, bad);
     }
-    printf("%s: %d runs, %d differ\n", fails ? "FAIL" : "PASS", runs, fails);
-    return fails != 0;
+    if (!runs) printf("nothing was run: no programs, entries or trials\n");
+    printf("%s: %d runs, %d differ\n", fails || !runs ? "FAIL" : "PASS", runs, fails);
+    return fails || !runs;
 }

@@ -16,7 +16,7 @@ typedef struct Ps2Game {
     /* after LOADFILE "loads" a module (path as the game gave it) */
     void (*module_loaded)(const char *path, int id);
     void (*init)(void);             /* after the ELF is loaded, before the kernel starts */
-    /* IOP modules run for real on the IOP core (AntStation chat's iopcore.c), NULL-terminated
+    /* IOP modules run for real on the IOP core (iopcore.c), NULL-terminated
        file names such as "GNKSOUND.IRX"; everything else is answered in C */
     const char *const *iop_modules;
 } Ps2Game;

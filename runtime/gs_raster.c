@@ -17,9 +17,11 @@
    pixel-history probe left out. Pixels are sampled at integer positions (pixel x covers
    ceil(left) <= x < ceil(right)), with a top-left rule on ties, as in the original. */
 #include <math.h>
+#include <xmmintrin.h>
 #include <string.h>
 #include "kernel.h"
 #include "gs.h"
+#include "gs_vk.h"
 
 typedef struct Setup {
     int iip, tme, fge, abe, fst;
@@ -196,7 +198,7 @@ static u32 z_max(u32 psm) {
     }
 }
 
-u64 g_gs_pixels;                        /* PS2_PERF (kernel.c, F&F chat): pixels visited (before the scissor test) */
+u64 g_gs_pixels;                        /* PS2_PERF (kernel.c, F&F side): pixels visited (before the scissor test) */
 static void shade(const Setup *s, int x, int y, const Attr *at) {
     g_gs_pixels++;
     if (x < s->scax0 || x > s->scax1 || y < s->scay0 || y > s->scay1) return;
@@ -545,9 +547,235 @@ static void line(const Setup *s, const GsVertex *v) {
    otherwise, so the normal path does nothing extra */
 void (*g_gs_fill_hook)(u64 pixels);
 
+/* ---- the Vulkan GS (gs_vk.c): this draw's Setup and primitive as the shader reads them ---- */
+static void pack_setup(const Setup *s, u32 o[64]) {
+    memset(o, 0, 256);
+    u32 f[] = { (u32)s->iip, (u32)s->tme, (u32)s->fge, (u32)s->abe, (u32)s->fst, s->fbp, s->fbw, s->fpsm, s->fbmsk,
+        s->zbp, s->zpsm, (u32)s->zmsk, (u32)s->ate, (u32)s->date, (u32)s->datm, (u32)s->zte, (u32)s->atst, (u32)s->afail,
+        (u32)s->ztst, s->aref, (u32)s->a, (u32)s->b, (u32)s->c, (u32)s->d, s->fix, (u32)s->pabe, (u32)s->colclamp,
+        (u32)s->fba, (u32)s->dthe, (u32)s->dimx, (u32)(s->dimx >> 32), (u32)s->scax0, (u32)s->scax1, (u32)s->scay0,
+        (u32)s->scay1, (u32)s->ofx, (u32)s->ofy, s->tbp, s->tbw, s->tpsm, s->tw, s->th, s->cpsm, s->csa, (u32)s->tcc,
+        (u32)s->tfx, (u32)s->wms, (u32)s->wmt, (u32)s->mip, s->minu, s->maxu, s->minv, s->maxv, s->ta0, s->ta1,
+        (u32)s->aem, s->fogcol, (u32)s->scanmsk, (u32)s->mmag };
+    memcpy(o, f, sizeof f);
+}
+static void pack_vertex(const GsVertex *v, u32 *o) {
+    o[0] = v->x; o[1] = v->y; o[2] = v->z; o[3] = v->u; o[4] = v->v;
+    o[5] = v->r; o[6] = v->g; o[7] = v->b; o[8] = v->a; o[9] = v->f;
+    memcpy(&o[10], &v->q, 4); memcpy(&o[11], &v->s, 4); memcpy(&o[12], &v->t, 4);
+}
+/* bytes of the frame/Z rows 0..maxy, or a texture's 1<<th rows, whole pages */
+static void span_of(u32 bp, u32 bw, u32 psm, u32 rows, u32 *lo, u32 *hi) {
+    u32 bits = gs_bits_per_pixel(psm);
+    u32 pw = bits <= 8 ? 128 : 64, ph = bits == 4 ? 128 : bits == 8 || bits == 16 ? 64 : 32;
+    u32 per_row = bw * 64 / pw; if (!per_row) per_row = 1;
+    *lo = bp * 256; *hi = *lo + ((rows + ph - 1) / ph) * per_row * 8192;
+}
+/* The bytes one row of a w-pages-wide buffer can touch: the page row holding y, plus one page for
+   a base pointer that isn't page aligned (a superset; geometry as span_of) */
+static void row_span(u32 bp, u32 bw, u32 psm, u32 y0, u32 y1, u32 *lo, u32 *hi) {
+    u32 bits = gs_bits_per_pixel(psm);
+    u32 pw = bits <= 8 ? 128 : 64, ph = bits == 4 ? 128 : bits == 8 || bits == 16 ? 64 : 32;
+    u32 per_row = bw * 64 / pw; if (!per_row) per_row = 1;
+    u32 r = per_row * 8192;
+    *lo = bp * 256 + (y0 / ph) * r; *hi = bp * 256 + (y1 / ph + 1) * r + 8192;
+}
+/* [lo, hi) byte ranges; one running past 4 MB wraps to 0 in GS memory, so it meets everything */
+static int ranges_meet(u32 a_lo, u32 a_hi, u32 b_lo, u32 b_hi) {
+    if (a_hi > GS_MEM_SIZE || b_hi > GS_MEM_SIZE) return 1;
+    return a_lo < b_hi && b_lo < a_hi;
+}
+/* the largest texel coordinate one axis can reach (wrap_coord): CLAMP and REPEAT stay inside the
+   size; REGION_CLAMP reaches MIN or MAX, REGION_REPEAT (v & MIN) | MAX, whatever the size says */
+static u32 tex_reach(int mode, u32 size, u32 min, u32 max) {
+    if (mode == 2) return min > max ? min : max;
+    if (mode == 3) return min | max;
+    return size - 1;
+}
+/* Z is read for the test (GEQUAL, GREATER) or written (ZMSK 0), with ZTE on; ALWAYS with ZMSK 1
+   touches no Z, wherever ZBP points */
+static int z_used(const Setup *s) { return s->zte && (s->ztst >= 2 || !s->zmsk); }
+
+/* A sprite that reads its own output (TXR0's flipped self-copy) in row bands instead of one
+   invocation for the whole sprite. The CPU draws rows top to bottom. A band is a run of rows whose
+   texel reads (all of them, as page rows) never touch what the band itself writes (frame and Z page
+   rows). So every texel a band reads is either written by an earlier band, which has finished (a
+   barrier follows every dispatch), or not written until after the band; that is exactly what the
+   CPU reads there. A row whose reads meet its own writes is drawn serially, in the CPU's pixel order.
+   The texel rows of a screen row are a superset: t at the row's top and bottom edge, 2 texels more
+   each side (bilinear's neighbour, rounding), wrapped as the sampler does or the whole texture.
+   Returns the band count (0: leave it serial). PS2_GSVK_NOBAND=1 keeps the all-serial path. */
+static int self_bands(const Setup *s, const GsVertex *v, int miny, int maxy, u32 *rows, int max) {
+    static int noband = -1;
+    if (noband < 0) noband = getenv("PS2_GSVK_NOBAND") != NULL;
+    if (noband) return 0;
+    s64 Y0 = (s64)v[0].y - s->ofy, Y1 = (s64)v[1].y - s->ofy;
+    double dy = (double)(Y1 - Y0);
+    Attr a, b;
+    attr_of(s, &v[0], &a);
+    attr_of(s, &v[1], &b);
+    double q = s->fst ? 1.0 : (b.q != 0.0 ? b.q : 1.0);
+    int th = 1 << s->th;
+    /* a texture whose reach is wider than its buffer reads outside its page rows: all serial */
+    if (tex_reach(s->wms, 1u << s->tw, s->minu, s->maxu) + 1 > (s->tbw ? s->tbw : 1u) * 64u) return 0;
+    int vreach = (int)tex_reach(s->wmt, 1u << s->th, s->minv, s->maxv), zu = z_used(s);
+    int n = 0, open = 0;
+    u32 bf_lo = 0, bf_hi = 0, bz_lo = 0, bz_hi = 0, br_lo = 0, br_hi = 0;
+    for (int y = miny; y <= maxy; y++) {
+        double vv[2];
+        for (int k = 0; k < 2; k++) {
+            double ty = dy != 0 ? ((double)(y + k) * 16 - (double)Y0) / dy : 0;
+            double t = a.t + (b.t - a.t) * ty;
+            vv[k] = s->fst ? t / 16.0 : t / q * (double)th;
+        }
+        double vlo = vv[0] < vv[1] ? vv[0] : vv[1], vhi = vv[0] < vv[1] ? vv[1] : vv[0];
+        if (!(vlo > -1e9 && vhi < 1e9)) return 0;           /* NaN or huge: leave it serial */
+        int t0 = (int)floor(vlo) - 2, t1 = (int)floor(vhi) + 2;
+        if (s->wmt == 1) {                /* CLAMP: both ends into the texture; all above it reads row 0, all below it the last */
+            t0 = t0 < 0 ? 0 : t0 > th - 1 ? th - 1 : t0;
+            t1 = t1 < 0 ? 0 : t1 > th - 1 ? th - 1 : t1;
+        }
+        else if (!(s->wmt == 0 && t0 >= 0 && t1 < th)) { t0 = 0; t1 = vreach; }
+        u32 r_lo, r_hi, f_lo, f_hi, z_lo = 0, z_hi = 0;
+        row_span(s->tbp, s->tbw, s->tpsm, (u32)t0, (u32)t1, &r_lo, &r_hi);
+        row_span(s->fbp, s->fbw, s->fpsm, (u32)y, (u32)y, &f_lo, &f_hi);
+        if (zu) row_span(s->zbp, s->fbw, s->zpsm, (u32)y, (u32)y, &z_lo, &z_hi);
+        int own = ranges_meet(r_lo, r_hi, f_lo, f_hi) || (zu && ranges_meet(r_lo, r_hi, z_lo, z_hi));
+        if (open) {
+            u32 nr_lo = r_lo < br_lo ? r_lo : br_lo, nr_hi = r_hi > br_hi ? r_hi : br_hi;
+            u32 nf_lo = f_lo < bf_lo ? f_lo : bf_lo, nf_hi = f_hi > bf_hi ? f_hi : bf_hi;
+            u32 nz_lo = z_lo < bz_lo ? z_lo : bz_lo, nz_hi = z_hi > bz_hi ? z_hi : bz_hi;
+            if (!own && !ranges_meet(nr_lo, nr_hi, nf_lo, nf_hi) && !(zu && ranges_meet(nr_lo, nr_hi, nz_lo, nz_hi))) {
+                br_lo = nr_lo; br_hi = nr_hi; bf_lo = nf_lo; bf_hi = nf_hi; bz_lo = nz_lo; bz_hi = nz_hi;
+                rows[3 * (n - 1) + 1] = (u32)y;
+                continue;
+            }
+            open = 0;
+        }
+        if (own && n && rows[3 * n - 1] && rows[3 * n - 2] == (u32)y - 1) { rows[3 * n - 2] = (u32)y; continue; }
+        if (n == max) return 0;
+        rows[3 * n] = (u32)y; rows[3 * n + 1] = (u32)y; rows[3 * n + 2] = (u32)own; n++;
+        if (!own) { open = 1; br_lo = r_lo; br_hi = r_hi; bf_lo = f_lo; bf_hi = f_hi; bz_lo = z_lo; bz_hi = z_hi; }
+    }
+    return n;
+}
+
+/* 1: the GPU took it (or there was nothing to draw); 0: the CPU must draw it */
+static int to_gpu(const Setup *s, const GsVertex *v, int count) {
+    u32 prim = g_gs.prim & 7u, kind;
+    s64 minx, maxx, miny, maxy;
+    if (s->mip) return 0;
+    if (prim >= 3 && prim <= 5 && count >= 3) {
+        kind = 2;
+        s64 X[3], Y[3];
+        for (int i = 0; i < 3; i++) { X[i] = (s64)v[i].x - s->ofx; Y[i] = (s64)v[i].y - s->ofy; }
+        s64 lx = X[0], hx = X[0], ly = Y[0], hy = Y[0];
+        for (int i = 1; i < 3; i++) { if (X[i] < lx) lx = X[i]; if (X[i] > hx) hx = X[i]; if (Y[i] < ly) ly = Y[i]; if (Y[i] > hy) hy = Y[i]; }
+        minx = imax(s->scax0, (int)ceil_div(lx, 16)); maxx = imin(s->scax1, (int)ceil_div(hx, 16) - 1);
+        miny = imax(s->scay0, (int)ceil_div(ly, 16)); maxy = imin(s->scay1, (int)ceil_div(hy, 16) - 1);
+    } else if (prim == 6) {
+        kind = 3;
+        s64 X0 = (s64)v[0].x - s->ofx, Y0 = (s64)v[0].y - s->ofy, X1 = (s64)v[1].x - s->ofx, Y1 = (s64)v[1].y - s->ofy;
+        s64 left = X0 < X1 ? X0 : X1, right = X0 < X1 ? X1 : X0, top = Y0 < Y1 ? Y0 : Y1, bottom = Y0 < Y1 ? Y1 : Y0;
+        minx = imax(s->scax0, (int)ceil_div(left, 16)); maxx = imin(s->scax1, (int)ceil_div(right, 16) - 1);
+        miny = imax(s->scay0, (int)ceil_div(top, 16)); maxy = imin(s->scay1, (int)ceil_div(bottom, 16) - 1);
+    } else return 0;                    /* points, lines */
+    if (minx > maxx || miny > maxy) return 1;
+    /* x past the frame buffer's width reaches the next page row, so two pixels of one dispatch could
+       share a word; the CPU draws such a draw (rare: a scissor wider than FBW) */
+    if ((u32)maxx >= s->fbw * 64u) return 0;
+    u32 su[64], pr[48] = { 0 };
+    pack_setup(s, su);
+    pr[0] = kind; pr[2] = (u32)minx; pr[3] = (u32)maxx; pr[4] = (u32)miny; pr[5] = (u32)maxy;
+    for (int i = 0; i < (kind == 2 ? 3 : 2); i++) pack_vertex(&v[i], &pr[8 + 13 * i]);
+    int zu = z_used(s);
+    /* batches keep one Z use: a draw that touches no Z never shares a batch with one that does */
+    u32 key[5] = { s->fbp, s->fbw, s->fpsm, zu ? s->zbp : ~0u, zu ? s->zpsm : ~0u };
+    u32 wlo, whi, zlo = 0, zhi = 0, tlo = 0, thi = 0;
+    span_of(s->fbp, s->fbw, s->fpsm, (u32)maxy + 1, &wlo, &whi);      /* fbp, zbp: in 256-byte blocks */
+    if (zu) span_of(s->zbp, s->fbw, s->zpsm, (u32)maxy + 1, &zlo, &zhi);
+    /* the CPU draws these, where two pixels of one dispatch can share a word: a frame or Z range
+       longer than GS memory (it meets itself), or Z meeting the frame (one pixel's Z word is
+       another's colour) */
+    if (whi - wlo > GS_MEM_SIZE || (zu && (zhi - zlo > GS_MEM_SIZE || ranges_meet(wlo, whi, zlo, zhi)))) return 0;
+    if (zu) {
+        if (zlo < wlo) wlo = zlo;
+        if (zhi > whi) whi = zhi;
+    }
+    if (s->tme) {
+        /* the rows and width the sampler can reach (region clamp and repeat go past TW x TH) */
+        u32 ur = tex_reach(s->wms, 1u << s->tw, s->minu, s->maxu), vr = tex_reach(s->wmt, 1u << s->th, s->minv, s->maxv);
+        span_of(s->tbp, s->tbw, s->tpsm, vr + 1, &tlo, &thi);
+        /* a texture reaching wider than its buffer reads past its page rows: may read anything */
+        if (ur + 1 > (s->tbw ? s->tbw : 1u) * 64u) { tlo = 0; thi = GS_MEM_SIZE; }
+    }
+    if (kind == 3 && thi > tlo && ranges_meet(tlo, thi, wlo, whi)) {     /* reads what it writes */
+        static u32 rows[3 * 2048];
+        int n = maxy - miny < 2048 ? self_bands(s, v, (int)miny, (int)maxy, rows, 2048) : 0;
+        static int bandlog = -1;
+        if (bandlog < 0) bandlog = getenv("PS2_GSVK_BANDLOG") != NULL;
+        if (bandlog) LOG("gsvk: self sprite rows %d-%d in %d bands", (int)miny, (int)maxy, n);
+        gsvk_draw_rows(su, pr, rows, n);
+        return 1;
+    }
+    gsvk_draw(su, pr, key, wlo, whi, tlo, thi);
+    return 1;
+}
+
+/* PS2_GS_CHECK_EACH: the first pixel of a sprite where the GPU's frame differs, and what the CPU's
+   sampling gives there */
+static void diagnose(const Setup *s, const GsVertex *v, int count) {
+    const u8 *gm = gsvk_gpu_mem();
+    if (!gm || (g_gs.prim & 7u) != 6 || count < 2) return;
+    static u8 save[GS_MEM_SIZE];
+    s64 X0 = (s64)v[0].x - s->ofx, Y0 = (s64)v[0].y - s->ofy, X1 = (s64)v[1].x - s->ofx, Y1 = (s64)v[1].y - s->ofy;
+    int minx = imax(s->scax0, (int)ceil_div(X0 < X1 ? X0 : X1, 16)), maxx = imin(s->scax1, (int)ceil_div(X0 < X1 ? X1 : X0, 16) - 1);
+    int miny = imax(s->scay0, (int)ceil_div(Y0 < Y1 ? Y0 : Y1, 16)), maxy = imin(s->scay1, (int)ceil_div(Y0 < Y1 ? Y1 : Y0, 16) - 1);
+    for (int y = miny; y <= maxy; y++)
+        for (int x = minx; x <= maxx; x++) {
+            u32 c = gs_read_pixel(s->fpsm, s->fbp, s->fbw, (u32)x, (u32)y);
+            memcpy(save, g_gs_mem, GS_MEM_SIZE); memcpy(g_gs_mem, gm, GS_MEM_SIZE);
+            u32 g = gs_read_pixel(s->fpsm, s->fbp, s->fbw, (u32)x, (u32)y);
+            memcpy(g_gs_mem, save, GS_MEM_SIZE);
+            if (c == g) continue;
+            Attr a, b; attr_of(s, &v[0], &a); attr_of(s, &v[1], &b);
+            double dx = (double)(X1 - X0), dy = (double)(Y1 - Y0);
+            double ty = dy != 0 ? ((double)y * 16 - (double)Y0) / dy : 0, tx = dx != 0 ? ((double)x * 16 - (double)X0) / dx : 0;
+            double ss = a.s + (b.s - a.s) * tx, tt = a.t + (b.t - a.t) * ty;
+            double u = s->fst ? ss / 16.0 : ss, vv = s->fst ? tt / 16.0 : tt;
+            int tu = (int)floor(u), tv = (int)floor(vv);
+            u32 raw = gs_read_pixel(s->tpsm, s->tbp, s->tbw, (u32)wrap_coord(tu, 1 << s->tw, s->wms, s->minu, s->maxu), (u32)wrap_coord(tv, 1 << s->th, s->wmt, s->minv, s->maxv));
+            LOG("gsvk check:   first differing pixel %d,%d: cpu %08x gpu %08x; cpu samples u %.17g v %.17g texel %d,%d raw %u texel color %08x; aref %u ta0 %u ta1 %u aem %d minu %u maxu %u minv %u maxv %u",
+                x, y, c, g, u, vv, tu, tv, raw, fetch(s, tu, tv), s->aref, s->ta0, s->ta1, s->aem, s->minu, s->maxu, s->minv, s->maxv);
+            LOG("gsvk check:   X0 %lld X1 %lld dx %a num %a tx %a a.s %a b.s %a ss %a ofx %d", (long long)X0, (long long)X1, dx,
+                (double)x * 16 - (double)X0, tx, a.s, b.s, ss, s->ofx);
+            return;
+        }
+}
+
+static void cpu_draw(const Setup *sp, const GsVertex *v, int count);
+static void draw(const GsVertex *v, int count);
+
+/* With the GPU GS on (vk or check), the drawing maths runs in round-to-nearest without
+   flush-to-zero, as the GPU's does: the game thread keeps MXCSR in the EE FPU's round-toward-zero
+   (main.c), which rounds the attribute maths down, e.g. 4095 * (32 / 4095) = 31.999999999999996, a
+   texel to the left, and a GPU can't round that way [verified 2026-11-30: TXR0's PS2_GS=check, the
+   first differing pixel's u]. The software GS alone (PS2_GS=soft, the default) keeps the game
+   thread's rounding, so its pictures stay as before: nearest moves TXR0's menu text a pixel left in
+   places, and which one a PS2 draws is open (a PCSX2 software-renderer comparison decides it). */
 void gs_draw(const GsVertex *v, int count) {
+    gsvk_init();
+    if (!g_gsvk) { draw(v, count); return; }
+    unsigned csr = _mm_getcsr();
+    _mm_setcsr(0x1f80);                 /* all exceptions masked, round to nearest, no FTZ/DAZ */
+    draw(v, count);
+    _mm_setcsr(csr);
+}
+
+static void draw(const GsVertex *v, int count) {
     Setup s;
     make_setup(&s);
+    gsvk_init();
     if (g_gs_fill_hook) {               /* area from the vertices (12.4 fixed): triangles half the box */
         u32 p = g_gs.prim & 7u;
         double w = 0, h = 0;
@@ -562,6 +790,34 @@ void gs_draw(const GsVertex *v, int count) {
         }
         g_gs_fill_hook((u64)(w * h) + 1);
     }
+    if (g_gsvk) {
+        if (to_gpu(&s, v, count)) { if (g_gsvk == 1) return; }
+        else {                          /* the CPU draws it: on memory brought up to date, then handed back */
+            gsvk_sync();
+            cpu_draw(&s, v, count);
+            gsvk_upload();
+            return;
+        }
+    }
+    cpu_draw(&s, v, count);
+    if (g_gsvk == 2 && gsvk_check_each()) {
+        static int told;
+        if (told++ < 12) {
+            LOG("gsvk check: this draw differs: prim %u tme %d fst %d abe %d alpha %d%d%d%d fix %u tfx %d tcc %d mmag %d fge %d iip %d "
+                "frame %u/%u/%#x zbuf %u/%#x zte %d ztst %d ate %d atst %d tex %u/%u/%#x %ux%u cpsm %#x wms %d wmt %d date %d pabe %d fba %d colclamp %d",
+                (u32)g_gs.prim & 7u, s.tme, s.fst, s.abe, s.a, s.b, s.c, s.d, s.fix, s.tfx, s.tcc, s.mmag, s.fge, s.iip,
+                s.fbp, s.fbw, s.fpsm, s.zbp, s.zpsm, s.zte, s.ztst, s.ate, s.atst, s.tbp, s.tbw, s.tpsm, 1u << s.tw, 1u << s.th,
+                s.cpsm, s.wms, s.wmt, s.date, s.pabe, s.fba, s.colclamp);
+            for (int i = 0; i < count && i < 3; i++)
+                LOG("gsvk check:   v%d x %u y %u z %u rgba %u,%u,%u,%u stq %g %g %g uv %u %u f %u", i, v[i].x, v[i].y, v[i].z,
+                    v[i].r, v[i].g, v[i].b, v[i].a, v[i].s, v[i].t, v[i].q, v[i].u, v[i].v, v[i].f);
+            diagnose(&s, v, count);
+        }
+    }
+}
+
+static void cpu_draw(const Setup *sp, const GsVertex *v, int count) {
+    Setup s = *sp;
     switch (g_gs.prim & 7u) {
     case 0: {                                           /* point: the pixel its position falls in [guess] */
         Attr a;

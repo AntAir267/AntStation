@@ -32,8 +32,9 @@ check: $(OUT)/iop_test $(OUT)/iop_cdvd_test
 	PS2_SPU2_WAV=$(OUT)/spu2_test.wav $(OUT)/iop_test
 	$(OUT)/iop_cdvd_test $(OUT)/cdvd_test.iso
 
-# The Fast and the Furious's LIBSD + IOPMAIN on the core (needs its ISO in ~/.local/share/fastfurious-native)
+# The Fast and the Furious's LIBSD + IOPMAIN on the core: FF_ISO=<your own disc image> (or in tests/local.mk)
+-include tests/local.mk
 harness-ff: $(OUT)/iop_harness
-	$(OUT)/iop_harness --ff --tail 2 --log $(OUT)/ff_harness.log
+	$(OUT)/iop_harness --ff --iso "$(FF_ISO)" --tail 2 --log $(OUT)/ff_harness.log
 
 .PHONY: all check harness-ff

@@ -314,10 +314,13 @@ static void command(u8 cmd) {
     case 0x0f: { u8 r[5] = { st, mode, 0, filter_file, filter_chan }; push_resp(3, r, 5, FIRST_DELAY); break; }
     case 0x10: push_resp(3, sector + 12, 8, FIRST_DELAY); break;               /* GetlocL: header + subheader */
     case 0x11: {                                                               /* GetlocP */
-        u8 m, s, f, am, as, af;
-        lba_msf(cur_lba, &am, &as, &af);
-        lba_msf(cur_lba > 0 ? cur_lba : 0, &m, &s, &f);
-        u8 r[8] = { 1, 1, bcd(m), bcd(s), bcd(f), bcd(am), bcd(as), bcd(af) };
+        /* track, index, the time within the track, then the time on the disc [verified: ps1-tests cdrom/getloc's console log]:
+           in the 2 s before track 1 the index is 0 and the track time counts down to 0; the lead-out is track AAh with its own
+           count from 0 (a game that answers for the sectors itself, ps1_cd_sector_hook, has no lead-out known here) */
+        const u32 abs = cur_lba + 150, end = n_discs && !ps1_cd_sector_hook ? discs[cur_disc].sectors + 150 : UINT32_MAX;
+        const u32 rel = abs < 150 ? 149 - abs : abs >= end ? abs - end : abs - 150;
+        u8 r[8] = { abs >= end ? 0xaa : 1, abs >= 150, bcd(rel / 4500), bcd(rel / 75 % 60), bcd(rel % 75),
+                    bcd(abs / 4500), bcd(abs / 75 % 60), bcd(abs % 75) };
         push_resp(3, r, 8, FIRST_DELAY);
         break;
     }

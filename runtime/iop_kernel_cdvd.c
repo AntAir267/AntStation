@@ -14,8 +14,8 @@
    #9 sceCdGetToc (the original has none). Not ported yet: the streaming functions (sceCdSt*, 56-61), sceCdSC,
    sceCdRC, sceCdReadClock, sceCdRI, sceCdRM, sceCdGetReadPos, sceCdLayerSearchFile and the dual-layer info.
 
-   Names and how The Fast and the Furious's IOPMAIN.IRX uses them (fastfurious-native/work/iopmain/irx.asm,
-   module-relative addresses) [verified: disassembly, F&F chat 2026-11-18]:
+   Names and how The Fast and the Furious's IOPMAIN.IRX uses them (the F&F port's work/iopmain/irx.asm,
+   module-relative addresses) [verified: disassembly, F&F side 2026-11-18]:
      #4  sceCdInit(mode)        0xda18, once, result unused
      #5  sceCdStandby()         0x2690, then sceCdSync(0) three times
      #6  sceCdRead(lsn, sectors, buf, mode) 0x2884; 0 = not started (then sceCdStatus is checked)

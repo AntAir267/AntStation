@@ -2,8 +2,8 @@
 
 Runs a PS2 game's own IOP modules (IRX files from its disc) on an R3000 interpreter, with the IOP system
 libraries they import rebuilt in C, the IOP's hardware registers and DMA, and an SPU2 that makes sound.
-Owner: the AntStation chat (started 2026-11-18). Everything the toolkit does not route here stays on the C
-path (sif.c / iop.c, the F&F chat's).
+Started 2026-11-18. Everything the toolkit does not route here stays on the C
+path (sif.c / iop.c, the F&F side's).
 
 ## Where it comes from
 Ported to C from ps2-native-recomp (work/ref/ps2-native-recomp, commit 9b0eef1, MIT, "Copyright (c) 2026
@@ -36,8 +36,8 @@ links module to module. Anything else answers 0 and is listed by iop_missing_*()
 
 ## cdvdman (iop_kernel_cdvd.c, 2026-11-18)
 For The Fast and the Furious's IOPMAIN.IRX, whose only missing imports were cdvdman 4-14, 28, 37, 75.
-Names are ps2sdk's export table; each checked against how IOPMAIN calls it [verified: fastfurious-native
-work/iopmain/irx.asm, module-relative addresses; the F&F chat checked 28/37/75 too]:
+Names are ps2sdk's export table; each checked against how IOPMAIN calls it [verified: the F&F port
+work/iopmain/irx.asm, module-relative addresses; the F&F side checked 28/37/75 too]:
 | # | name | IOPMAIN's use | ours |
 | --- | --- | --- | --- |
 | 4 | sceCdInit | 0xda18, result unused | 1 |
@@ -64,7 +64,7 @@ while the IOP is inside CpuSuspendIntr) with a0 = 1 (SCECdFuncRead). sceCdGetRea
 
 Also in the core since then: **SET_SREG (cid 0x80000001) from the EE** (iop_kernel_sif.c): IOPMAIN's start
 routine spins on sceSifGetSreg(31) until the EE sets it to its receive ring (0x5fd8c0) [verified: irx.asm
-0x10db8, F&F SPEC.md]. **sif.c (F&F chat) must route the EE's 0x80000001 to iop_core_cmd** (it drops it now,
+0x10db8, F&F SPEC.md]. **sif.c (for F&F) must route the EE's 0x80000001 to iop_core_cmd** (it drops it now,
 "nothing to do"), or IOPMAIN's start never returns in the game.
 
 Tests (2026-11-18) [verified]: `make -f tests/iop.mk check`: iop_test 70 checks, 0 failed (unchanged);
@@ -77,7 +77,7 @@ wakes within one slice. `make -f tests/iop.mk harness-ff` (iop_harness --ff, on 
 LIBSD and IOPMAIN start and return 0 (IOPMAIN after the EE's SET_SREG), **no
 import missing**, RPC server **0x00012345** registered, SIF command handlers **0 and 1** added. The CD path
 itself runs only after the EE's IOPMAIN command 0 (sceCdInit/Mmode/Callback at 0xda08), which the harness
-doesn't send: in-game reads are the F&F chat's run.
+doesn't send: in-game reads are the F&F side's run.
 
 ## Interface (as built)
 - `iop_core_load(path, irx, size, args, argsize)`: links the IRX (relocations, imports), runs its start
@@ -100,7 +100,7 @@ Switches (environment, for testing): PS2_SPU2_WAV=path writes the SPU2's output 
 PS2_SPU2_NOAUDIO=1 opens no audio device; PS2_IOP_TRACE=1 logs modules, threads, RPC traffic and DMA (2 adds
 every HLE call); PS2_SPU2_TRACE=1 logs every key on with the voice's settings.
 
-### Needed from sif.c (F&F chat), not done here
+### Needed from sif.c (for F&F), not done here
 1. **A sized IOP -> EE packet**: RPC ends are 48 bytes, IOP binds 36, IOP calls 56; sif_ee_packet takes 32.
    iopcore.c has a weak `sif_ee_send(const void *pkt, u32 size)` that forwards <= 32 bytes and truncates the
    rest (logged once). sif.c should define the strong one: like sif_ee_packet, but copy `size` bytes and set
@@ -127,7 +127,7 @@ every HLE call); PS2_SPU2_TRACE=1 logs every key on with the voice's settings.
   "gnkSound> Driver version 1.0.0 (C)Genki Jan 25 2001". **0x00099986 is not GNKSOUND's**: the constant is
   only in GNKIMODE.IRX (the i-mode link) [verified: scan of every IRX on the disc for `ori 0x9986`].
   GNKSOUND binds to an EE server **0x00099981** at start and calls it (fn 0, 64 bytes) to send status.
-- **Captures** (scratch game folders, toolkit and txr0-native untouched): work/iop/txr0cap (TXR0 as it is,
+- **Captures** (scratch game folders, toolkit and the TXR0 port untouched): work/iop/txr0cap (TXR0 as it is,
   GNKSOUND answered with zeros, logs every call and the IOP memory the EE wrote, gnk_calls.bin): 1,653 calls,
   the same in a 1,800- and a 4,000-frame run with pad input: init (fn 0,2,6,5,3), 797 bank chunks of 2 KB (fn
   10 {0, 0, IOP src, SPU dst} + fn 11 wait), banks 2-5 (fn 16/17/19/20 with headers in IOP heap blocks), then
@@ -142,14 +142,14 @@ every HLE call); PS2_SPU2_TRACE=1 logs every key on with the voice's settings.
   the title music]). Listening is the maintainer's. Then, about frame 1200 (where the title used to fall back), the EE
   game dies: "hardware access outside known ranges: 907d4dc8" in f_001470f0 (a TIM2/"TLC2" chunk walk) <-
   0x1327d0 <- 0x1312d0 <- 0x141610 <- 0x141790 [verified: gdb]. Same with and without pad input. New
-  ground for the TXR0 chat (the game now goes past the point it stopped at); not traced to the IOP core.
+  ground for the TXR0 side (the game now goes past the point it stopped at); not traced to the IOP core.
 - **Harness replay of the in-game capture** (work/iop/eecap1.bin: every EE -> IOP write and routed packet of
   that run; `--eecap eecap1.bin --alloc-base ac2c0` loads the modules where the game did) [verified]:
   1,672 packets, 4,848 memory writes (2.9 MB), 22.8 s of IOP time in 0.16 s, **peak 14,929 (-6.8 dBFS),
   RMS 4,237 (-17.8 dBFS)**, 50 key ons; WAV at work/iop/replay3.wav.
 
 ## Open items
-- The three sif.c/iop.c items above (F&F chat), then TXR0's iop_modules line (TXR0 chat) and the crash.
+- The three sif.c/iop.c items above (for F&F), then TXR0's iop_modules line (for TXR0) and the crash.
 - In a window: the SDL3 stream (48 kHz, at most 0.2 s queued, drops beyond). Not tried yet (headless only).
 - IOPMAIN (F&F): cdvdman done (above); also imports ioman 7 write to files, sifcmd 8 SetCmdBuffer (a handler table in the module's buffer: AddCmdHandler is
   kept as a list, which is what it needs), vblank 5/6, sysmem 4/5/7/14, libsd (load LIBSD.IRX first or the

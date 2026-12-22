@@ -129,7 +129,7 @@ int main(int argc, char **argv) {
     fclose(f);
     game_init();
     snprintf(g_save_dir, sizeof g_save_dir, "%s", save);
-    /* compiled Vulkan pipelines are kept between runs in <user>/cache/pipelines.bin (mclr-native 546689b) */
+    /* compiled Vulkan pipelines are kept between runs in <user>/cache/pipelines.bin (the MCLR port 546689b) */
     { extern char g_vk_cache_dir[1024]; snprintf(g_vk_cache_dir, sizeof g_vk_cache_dir, "%s/cache", save); }
     io_init(disc, save, data);
     util_set_save(save);

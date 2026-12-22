@@ -18,7 +18,7 @@ only through a PATCH_ENTRY hook at the target: any other call, jump or fall-thro
 the build, naming the address) and extra_entries.txt (one hex address per line).
 
 Writes OUTDIR/f_NNN.c (one C function per guest function), funcs.h, dispatch.c (guest address to
-C function), image.h and report.txt. Forked from mclr-native/tools/mipsc.py (public domain): same
+C function), image.h and report.txt. Forked from the MCLR port's tools/mipsc.py (public domain): same
 walk/emit structure, R5900 instruction set instead of Allegrex. Generated code uses runtime/ee.h.
 
 The executable is static (no relocations), so functions are found from jal targets, the entry
@@ -33,7 +33,7 @@ import liberx
 R.config.pseudos_enablePseudos = False
 FILE_FUNCS = 300
 
-# Where the port changes the game (address -> C), as in mclr-native: set per game from
+# Where the port changes the game (address -> C), as in the MCLR port: set per game from
 # CONFIG_DIR/patches.py; each hook is documented where the game defines it.
 PATCH_ENTRY, PATCH_AFTER, PATCH_JUMP, HOOKS, PATCH_EXCLUDE = {}, {}, {}, [], []
 CONFIG = {'dir': None, 'code_end': None}

@@ -2,7 +2,7 @@
    handlers, alarms, and the other syscalls the game's libkernel wraps. One guest thread runs at a
    time; switches happen only inside kernel calls and hardware polls, and interrupts are delivered
    there too (and while every thread waits). The thread/fiber structure follows
-   mclr-native/runtime/kernel.c (public domain); the PS2 calls are written from the PS2 SDK docs. */
+   the MCLR port's runtime/kernel.c (public domain); the PS2 calls are written from the PS2 SDK docs. */
 #define _GNU_SOURCE
 #include <stdlib.h>
 #include <execinfo.h>
@@ -69,7 +69,7 @@ static Sema semas[MAX_SEMAS];
 
 CPU *k_cur_cpu(void) { return &cur->c; }
 
-/* fibers (from mclr-native) */
+/* fibers (from the MCLR port) */
 __asm__(".text\n.globl fiber_switch\n.type fiber_switch,@function\nfiber_switch:\n"
         "push %rbp\npush %rbx\npush %r12\npush %r13\npush %r14\npush %r15\n"
         "mov %rsp,(%rdi)\nmov %rsi,%rsp\n"
@@ -262,7 +262,7 @@ static void deliver(void) {
         }
         {   /* PS2_PERF: every 300 VBLANKs, three game-frame markers (DISPFB changes and writes, gs.c;
                VBLANKs in which the GS drew), wall time and host CPU time. Under PS2_VCLOCK they give
-               the game's own rate; on the wall clock fewer mean the PC didn't keep up (F&F chat) */
+               the game's own rate; on the wall clock fewer mean the PC didn't keep up (for F&F) */
             static int on = -1; static u64 last_ns, last_cpu_ns, last_flips, last_writes, last_kicks, drawn, kicks0, pix0;
             extern u64 g_gs_flips, g_gs_dispfb_writes, g_gs_kicks, g_gs_pixels;
             if (on < 0) on = getenv("PS2_PERF") != NULL;
@@ -286,7 +286,7 @@ static void deliver(void) {
                 kicks0 = g_gs_kicks; pix0 = g_gs_pixels;
             }
         }
-        iop_core_run();                 /* the IOP core catches up once per frame too */                     /* GS: present the frame the CRTC shows (the GS chat's gs code) */
+        iop_core_run();                 /* the IOP core catches up once per frame too */                     /* GS: present the frame the CRTC shows (the GS side's gs code) */
         movie_vsync();
         {   /* the hang watch: new drawing, a new display address or a movie playing (hang.c) */
             extern u64 g_gs_kicks, g_gs_flips; extern int movie_active(void); static u64 movie_vblanks;
@@ -585,7 +585,7 @@ void guest_syscall(CPU *c, u32 pc) {
 
 /* A 1 ms host timer marks interrupts as possibly due; translated loops check the flag on every
    backward branch (IRQ_CHECK in ee.h) and come here. */
-/* Test switch PS2_PROF=VBLANK:FILE (F&F chat): from that VBLANK on, sample the host program counter
+/* Test switch PS2_PROF=VBLANK:FILE (for F&F): from that VBLANK on, sample the host program counter
    1000 times a second of CPU time (SIGPROF) and, at exit, write "offset count" lines to FILE, offsets
    into this binary (resolve with nm -n; translated functions are hidden symbols). No system setup,
    unlike perf. */

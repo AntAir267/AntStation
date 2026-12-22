@@ -20,6 +20,7 @@
 #include "video.h"
 #include "movie.h"
 #include "gs.h"
+#include "gs_vk.h"
 
 /* ------------------------------------------------------------------- privileged registers */
 
@@ -152,7 +153,7 @@ static void trace_draw(const GsState *s) {
         ((int)v->x - ox) / 16, ((int)v->y - oy) / 16, v->z);
 }
 
-/* Test switches (F&F chat, by agreement with the TXR0 chat; off by default):
+/* Test switches (F&F side, by agreement with the TXR0 side; off by default):
    PS2_GS_SKIP=MASK draws no primitive whose PRIM type bit is set (bit 0 point ... bit 6 sprite);
    PS2_GS_PROBE=X,Y:N during VBLANK N logs every primitive whose bounding box covers pixel X,Y
    (frame coordinates, offset removed): type, context, ZBUF, TEST, TEX0 and every vertex. N = auto:
@@ -463,6 +464,8 @@ void gs_vsync(void) {
     gs_stats();
     if (smode2 & 1u) odd_field ^= 1;
     raise_event(8);                                     /* VSINT */
+    gsvk_init();                                        /* PS2_GS_CHECK_FROM: check mode may start here */
+    gsvk_sync();                                        /* the Vulkan GS: run the frame's work (check: compare) */
     if (movie_active()) return;
     const u8 *rgba;
     int w, h;

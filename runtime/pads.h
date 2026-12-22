@@ -1,7 +1,7 @@
 #pragma once
 /* Controllers for the PS2 games (pads.c): every connected controller, by the rules in
    the ports' goals, "Every controller works". The keyboard and test scripts are merged on
-   top by the caller (video.c). AntStation chat, 2026-11-18. */
+   top by the caller (video.c). 2026-11-18. */
 #include <stdint.h>
 
 /* Once, after SDL is up (or headless). Opens the gamepad subsystem; a headless run opens it only

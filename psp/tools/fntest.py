@@ -14,7 +14,7 @@
 Every test starts from a pristine image: data, bss and the state's scratch memory are restored before it,
 and an MD5 of each is part of the result, so writes to globals can't leak into the next test.
 """
-import hashlib, os, random, re, shutil, struct, subprocess, sys, time
+import glob, hashlib, os, random, re, shutil, struct, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mipsc
 from insntest import R, I, J, lui, ori, lw, sw, lwc1, swc1, lvq, svq, JR_RA, nid
@@ -736,8 +736,9 @@ def run_cmd(out, secs):
     os.makedirs(sysdir, exist_ok=True)
     ini = os.path.join(sysdir, 'ppsspp.ini')
     if not os.path.exists(ini):
-        # a PPSSPP config to start from (set CPUCore = 0 in it), outside the user's own: FN_PPSSPP_INI, else MCLR's
-        src = os.environ.get('FN_PPSSPP_INI', os.path.join(os.path.dirname(ROOT), 'mclr-native/work/insnpp/ppsspp/PSP/SYSTEM/ppsspp.ini'))
+        # a PPSSPP config to start from (set CPUCore = 0 in it), outside the user's own: FN_PPSSPP_INI, else one a port beside this one made
+        src = os.environ.get('FN_PPSSPP_INI') or next(iter(sorted(glob.glob(os.path.join(os.path.dirname(ROOT), '*/work/insnpp/ppsspp/PSP/SYSTEM/ppsspp.ini')))), None)
+        if not src: sys.exit('fntest: set FN_PPSSPP_INI to a ppsspp.ini to start from')
         text = open(src).read()
         text = text.replace('FunctionReplacements = True', 'FunctionReplacements = False')
         text = text.replace('CheckForNewVersion = True', 'CheckForNewVersion = False')

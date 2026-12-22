@@ -80,7 +80,7 @@ static void spr_copy(u8 *ee_regs, int ch, u32 madr, u32 qwc) {
     }
 }
 
-u32 gif_read_local(u8 *dst, u32 qwc);   /* GS -> EE readback through VIF1 (the GS chat's gif.c; weak.c default) */
+u32 gif_read_local(u8 *dst, u32 qwc);   /* GS -> EE readback through VIF1 (the GS side's gif.c; weak.c default) */
 
 static void transfer_normal(u8 *ee_regs, int ch) {
     u32 madr = *reg(ee_regs, ch, MADR), qwc = *reg(ee_regs, ch, QWC) & 0xffff;

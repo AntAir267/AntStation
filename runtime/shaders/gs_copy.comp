@@ -1,0 +1,25 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+/* Local -> local transfer (gs_mem.c local_copy). Source and destination apart: one invocation a
+   pixel. Overlapping (serial = 1): one invocation walks the rectangle in the order TRXPOS DIR gives,
+   exactly as the CPU does. */
+layout(local_size_x = 64) in;
+#include "gs_common.glsl"
+layout(push_constant) uniform PC { uint sbp, sbw, spsm, ssax, ssay, dbp, dbw, dpsm, dsax, dsay, rrw, rrh, dir, serial; } pc;
+void copy1(uint x, uint y) {
+    uint v = read_pixel(pc.spsm, pc.sbp, pc.sbw, (pc.ssax + x) & 0x7ffu, (pc.ssay + y) & 0x7ffu);
+    write_pixel(pc.dpsm, pc.dbp, pc.dbw, (pc.dsax + x) & 0x7ffu, (pc.dsay + y) & 0x7ffu, v);
+}
+void main() {
+    uint i = gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u + gl_GlobalInvocationID.x;   /* 2D grid of groups */
+    if (pc.serial != 0u) {
+        if (i != 0u) return;
+        for (uint j = 0u; j < pc.rrh; j++) {
+            uint y = (pc.dir & 2u) != 0u ? pc.rrh - 1u - j : j;
+            for (uint k = 0u; k < pc.rrw; k++) copy1((pc.dir & 1u) != 0u ? pc.rrw - 1u - k : k, y);
+        }
+        return;
+    }
+    if (i >= pc.rrw * pc.rrh) return;
+    copy1(i % pc.rrw, i / pc.rrw);
+}

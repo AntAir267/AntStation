@@ -1,5 +1,5 @@
 /* MCSERV (RPC 0x80000400): the memory card in slot 1 kept as a host folder,
-   ~/.local/share/<share_dir>/memcard/port0 (port 1 reports no card). Owned by the TXR0 chat.
+   ~/.local/share/<share_dir>/memcard/port0 (port 1 reports no card).
 
    Sony libmc numbering and layouts [verified: TXR0's libmc decompiled, 0x116060-0x117190]:
    - 48-byte descriptor (fn 1, 3, 4, 5, 6, 10, 16, 17, 20, 21): +0 fd, +4 port, +8 slot, +0xc size

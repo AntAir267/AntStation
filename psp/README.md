@@ -4,12 +4,12 @@ The PSP side of the toolkit: an Allegrex (MIPS + VFPU) to C translator and the H
 Vulkan 1.3, ATRAC/SAS/sceAudio, sceMpeg through FFmpeg, saves, native dialog screens, PC Settings) that a PSP game
 builds on. Made on 2026-11-18 by merging the two ports' copies of the same code:
 
-- **mclr-native** (Midnight Club: L.A. Remix), where it was written: common base d309c86, HEAD 71dd573.
-- **rbu-native** (Rock Band Unplugged), a copy of mclr d309c86 plus mclr's VFPU constant fix (327d1bd): HEAD 15ead87
+- **the MCLR port** (Midnight Club: L.A. Remix), where it was written: common base d309c86, HEAD 71dd573.
+- **the RBU port** (Rock Band Unplugged), a copy of mclr d309c86 plus mclr's VFPU constant fix (327d1bd): HEAD 15ead87
   (same tree as fd47ed6 before its author rewrite).
 
 Rock Band Unplugged builds on it out of tree with the same translation and the same frames as its own build (see
-"Proof"). Midnight Club moves later, by its own chat: its game-only parts stayed in mclr-native (see "Left behind").
+"Proof"). Midnight Club moves later: its game-only parts stayed in the MCLR port (see "Left behind").
 
 ## Layout
 
@@ -37,7 +37,7 @@ psp/runtime/
   atrac.c, audio.c, mpeg.c, io.c, sys.c, utility.c, ui.c/.h, settings.c, font_data.h
 ```
 Third-party builds (SDL3 shared, FFmpeg static libavcodec/libavutil) are not in git: `PSP_THIRD` points at them,
-default the game's own `third_party/` (mclr-native's and rbu-native's copies are identical [verified: diff -rq]).
+default the game's own `third_party/` (the MCLR port's and the RBU port's copies are identical [verified: diff -rq]).
 
 ## A game on the PSP layer
 
@@ -97,7 +97,7 @@ Plus PATCH_* hooks into the translated code, declared in HOOKS.
 
 From both (the common base): translator, kernel, GE, Vulkan back end, audio, movies, saves, dialogs, settings page.
 
-From rbu-native (generic gains): mipsc.py fixed-address ELF EXEC support (pointer scanning, jump tables bounded by
+From the RBU port (generic gains): mipsc.py fixed-address ELF EXEC support (pointer scanning, jump tables bounded by
 the switch's sltiu, .init/.fini as code, prologue sweep, `goto` for code above a guessed entry), the run-time entries
 file, vuc2i/vc2i writing a quad; kernel: sleep/wakeup counts, message pipes, thread status queries, event flag
 poll/clear, MaxFree/TotalFree memory, QueryModuleInfo, volatile memory, per-thread interrupt state, no switch or poll
@@ -108,7 +108,7 @@ ioctls, directories, mkdir/rmdir/remove, memory stick insert callback; pads: tri
 all directions, sceCtrlReadLatch; settings page: held left/right repeats, Select closes; RBU_WAV writes mono too;
 111 more import names. All 259 HLE entry points of rbu (a superset of mclr's 206) are kept [verified: symbol lists].
 
-From mclr-native 71dd573 (generic gains): saved Vulkan pipelines (<user>/cache/pipelines.bin, timing logged at exit),
+From the MCLR port 71dd573 (generic gains): saved Vulkan pipelines (<user>/cache/pipelines.bin, timing logged at exit),
 fractional render scale and `vk_set_native` (render at the window's size; plumbing only, see merge notes), plain
 (nearest) blit when the frame is presented at its own size, depth worked out in double (vp_scale.w/vp_center.w), a
 discard-free pipeline when no alpha test can fail (KILL specialization constant), the GE's own thread (behind
@@ -117,22 +117,22 @@ game_tick_deferrable), k_at_exit on game exit and window close, ge_sync before f
 io_archive (the archives the game stats, for the runtime's own reads), 32 settings rows, ATLOG, fntest.py +
 fn_main.c + fn_compare.py, framediff.py.
 
-From rbu-native, game-only (moved to its game folder, not here): lag calibration (rbu_judge_time, rbu_draw_time,
+From the RBU port, game-only (moved to its game folder, not here): lag calibration (rbu_judge_time, rbu_draw_time,
 rbu_draw_secs, PATCH_AFTER table, Audio/Video lag rows), its Xbox prompts on the 0x9e01a74dcc198a70 button sheet,
 Select opens PC Settings, the miss/song/RAM-dump test aids, the disc identity for install.py.
 
-## Left behind in mclr-native (Midnight Club only; for its own move)
+## Left behind in the MCLR port (Midnight Club only; for its own move)
 
-Everything game-only now has a hook (v0.5.0) and builds out of tree from tests/games/mclr (see v0.5.0). Still in mclr-native,
+Everything game-only now has a hook (v0.5.0) and builds out of tree from tests/games/mclr (see v0.5.0). Still in the MCLR port,
 not needed by the build: its tools covgen/covdiff/testrun/watchsum/sheet/portable/release and the mc3/citylight/formats/mist
-folders, and citylight.bin (20 MB, read from mclr-native's committed copy at build time).
+folders, and citylight.bin (20 MB, read from the MCLR port's committed copy at build time).
 
 ## Proof: Rock Band Unplugged out of tree (2026-11-18, RDNA 3.5 laptop GPU, RADV)
 
 Game folder work/rbu-oot (scratch): Makefile including psp.mk, config/ (patches.py with the lag hooks, extra_entries.txt,
 game.py), game/rbu.c (g_game, lag calibration, Select opens PC Settings, Xbox prompts on its button sheet, test aids), all
-moved unchanged from rbu-native 15ead87. Reference: rbu-native 15ead87 built with its own Makefile in work/rbu-ref.
-- Translation [verified]: 4,582 of 4,582 functions identical to rbu-native's own gen/ (which its HEAD mipsc.py reproduces
+moved unchanged from the RBU port 15ead87. Reference: the RBU port 15ead87 built with its own Makefile in work/rbu-ref.
+- Translation [verified]: 4,582 of 4,582 functions identical to the RBU port's own gen/ (which its HEAD mipsc.py reproduces
   byte for byte); image.bin, dispatch.c, hle.h, hle_weak.c, report.txt identical; funcs.h differs only by the three hook
   prototypes (HOOKS) that rbu kept in cpu.h.
 - Run [verified]: both builds `--test --headless --secs 90 --shot-every 60` on rbu's Quickplay route (RBU_KEYS: X x6,
@@ -160,10 +160,7 @@ the GPU (new).
 
 ## Building on the worker PCs
 psp.mk's PSP_THIRD (SDL3 + FFmpeg builds, ~23 MB, not in git) defaults to the game's own third_party/ (the toolkit's
-out-of-tree test games use mclr-native's) and must exist at that path on every PC a job can land on. Present on the NVIDIA build PC and the GTX 1060 PC; copied to the AMD laptop and
-the studio PC 2026-11-18 (it was missing there, and unpinned --share-gpu jobs go to the AMD laptop first). A new worker needs the
-same one-time copy: `tar czf - mclr-native/third_party/{sdl3,ffmpeg-rel}` from the projects folder into `t7 shell --on X
-"tar xzf - -C ~"`.
+out-of-tree test games use the MCLR port's) and must exist at that path on every PC that builds. A new PC needs a one-time copy.
 
 ## Changes since v0.1.0
 
@@ -193,7 +190,7 @@ same one-time copy: `tar czf - mclr-native/third_party/{sdl3,ffmpeg-rel}` from t
   keeps the host's listing. Rock Band's route: 89/89 frames and the log identical [verified: runs v020/v021].
 
 ### v0.2.2 (2026-11-18)
-- runtime/watch.c (new): `<PREFIX>_WATCHW=addr,vblank` guest write watch, from rbu-native's game/rbu.c
+- runtime/watch.c (new): `<PREFIX>_WATCHW=addr,vblank` guest write watch, from the RBU port's game/rbu.c
   (moved unchanged but for its name). From that vblank the page holding addr and its 0x4xxxxxxx mirror are
   read-only; each store covering addr logs the host code offset (addr2line -f -e BIN OFFSET gives the guest
   function and the gen/ line), and each store is single-stepped through. Called from disp.c before
@@ -219,7 +216,7 @@ same one-time copy: `tar czf - mclr-native/third_party/{sdl3,ffmpeg-rel}` from t
 ### v0.3.1 (2026-11-18): movies, from Burnout Legends' first PMF
 - mpeg.c: only streams the game registered (RegistStream type 0 AVC, 1 ATRAC3+) are kept at demux; until a
   game registers any, all are kept as before. Burnout registers only video and its kept audio held 32 ring
-  packets forever, so the movie never ended [verified by its chat: run r3, 0x08a65250].
+  packets forever, so the movie never ended [verified by its port: run r3, 0x08a65250].
 - mpeg.c sceMpegAvcCsc: alpha opaque (0xff / 5551 bit / 4444 0xf), as the AvcDecode path writes; with 0 its
   movies were black [guess: drawn with alpha test or blending; to confirm in its next run].
 - Rock Band's route unchanged (v031 vs v023) but it plays no movie there, so this is unchecked in a game
@@ -229,7 +226,7 @@ same one-time copy: `tar czf - mclr-native/third_party/{sdl3,ffmpeg-rel}` from t
 - mpeg.c: a movie's last access unit (nothing after it to end it) is handed out once all of the stream
   (its size from QueryStreamSize) has been put, so the last frame decodes. Rock Band's route unchanged
   (v032 vs v031; no movie there). Open, Burnout Legends: its title loop movie (startB.pmf) stops being read
-  557 KB before the end at 14 s and freezes at 22 s. Re-read by its chat [verified: disassembly]: those packets
+  557 KB before the end at 14 s and freezes at 22 s. Re-read by its port [verified: disassembly]: those packets
   were start.pmf's (its whole stream); startB was only prefetched. The stall was start.pmf's last AU never handed
   out, so the game's end check never fired: this fix. Its put callback (0x08a64f70) writes at the address given
   and never reads ring +4/+8, so the base-address and packet-count behaviour is fine for it. Rerun pending.
@@ -237,7 +234,7 @@ same one-time copy: `tar czf - mclr-native/third_party/{sdl3,ffmpeg-rel}` from t
 ### v0.3.3 (2026-11-18)
 - mpeg.c: the end-of-stream check keeps the last 8 queried stream sizes and ends when the bytes put reach one
   (within a packet); counts reset at RingbufferConstruct, Create and FlushAllStream. v0.3.2's single size was
-  overwritten by Burnout querying startB.pmf's header before start.pmf played [verified by its chat: run r5].
+  overwritten by Burnout querying startB.pmf's header before start.pmf played [verified by its port: run r5].
   Rock Band's route unchanged (v033 vs v032). Burnout rerun pending.
 
 ### v0.3.4 (2026-11-18)
@@ -247,7 +244,7 @@ same one-time copy: `tar czf - mclr-native/third_party/{sdl3,ffmpeg-rel}` from t
 
 ### v0.3.5 (2026-11-18)
 - mpeg.c: each end of stream re-bases the byte count, so movies chained in one stream each end (Burnout:
-  start.pmf then startB.pmf in one handle and ring, then startB again to loop [verified by its chat: r8]).
+  start.pmf then startB.pmf in one handle and ring, then startB again to loop [verified by its port: r8]).
   Edge case left: if the next movie's packets are put before the last AU is asked for, that AU ends at the next
   movie's first AU delimiter instead and the count isn't re-based [guess: Burnout waits for an empty ring].
   Rock Band's route unchanged (v035 vs v033).
@@ -255,15 +252,15 @@ same one-time copy: `tar czf - mclr-native/third_party/{sdl3,ffmpeg-rel}` from t
 ### v0.3.7 (2026-11-18)
 - atrac.c sceAtracDecodeData: a streamed buffer with no whole packet left returns 0x80630023 (buffer is empty)
   instead of 0x80630010 (no data). Burnout Legends' decoder thread waits only on 0x80630023 and spun forever,
-  stopping game time 5 s after Start [verified by its chat: r10-r12, disassembly 0x08a78580-0x08a7873c]; the
+  stopping game time 5 s after Start [verified by its port: r10-r12, disassembly 0x08a78580-0x08a7873c]; the
   value is zmbkilla's psprecomp fork's SCE_ERROR_ATRAC_BUFFER_IS_EMPTY. Non-streamed buffers keep NO_DATA.
-  Rock Band (streams five stems) [verified by its chat 2026-11-23, via t7]: v0.3.7 vs v0.2.3 on its 90 s route, 89/89
+  Rock Band (streams five stems) [verified by its port 2026-11-23]: v0.3.7 vs v0.2.3 on its 90 s route, 89/89
   frames and count lines identical, 0 ATRAC decode errors either way.
 
 ### v0.4.2 (2026-11-23): ideas from psprecomp v0.6.0 (14749c1), in our own code
 Read in work/ref/psprecomp (MIT); no code copied, so no NOTICE entry. Checks: tests/games/rbu/check.sh (Rock Band
 Unplugged as the toolkit's check game: its game/ and config/ from work/rbu-oot; gen/, build/, out/, runs/ ignored), run
-2026-11-23 on the main laptop's RDNA 3.5 laptop GPU (the AMD laptop away) [verified: work/t7/20261123-113633/run.log].
+2026-11-23 on the main laptop's RDNA 3.5 laptop GPU (the AMD laptop away) [verified: run 20261123-113633/run.log].
 - io.c: sceIoOpen, OpenAsync, Getstat and Dopen refuse a NULL name with 0x80010016 (EINVAL) and "" with 0x80010002
   (ENOENT) before any host access (Getstat also a NULL output). An open never returns a directory as a file: a host
   directory (memory stick, or the disc folder) and an ISO directory record (disc0:/, disc0:/DIR) give ENOENT [guess for
@@ -291,9 +288,9 @@ Unplugged as the toolkit's check game: its game/ and config/ from work/rbu-oot; 
   frame stack; ours has none (jal is a C call, `jr ra` a C return), so nothing blocks musttail. Our own limit instead:
   `jr ra` returns to the C caller even if the guest changed ra (psprecomp's ra_is_jump handles that); no game seen.
 - Route (Rock Band 90 s Quickplay, tests/games/rbu/runcmp.sh + cmpruns.py): v0.4.2 vs v0.4.1, twice, 89/89 frames and
-  100/100 log lines identical. Not run: NVIDIA (T7) and validation layers (no Vulkan code changed).
+  100/100 log lines identical. Not run: NVIDIA and validation layers (no Vulkan code changed).
 
-- [verified by Rock Band's chat 2026-11-23, its pin 354c6b1]: v0.4.2 vs v0.3.7 in tree, LOOP_HOOK off: all 14 gen files
+- [verified by the Rock Band port 2026-11-23, its pin 354c6b1]: v0.4.2 vs v0.3.7 in tree, LOOP_HOOK off: all 14 gen files
   identical (sha256); 90 s route on the RDNA 3.5 laptop GPU and the NVIDIA build PC's RTX 4070, both with validation: 89/89 frames, 0 count-line
   differences, 0 validation messages, 0 ATRAC errors (covers the NVIDIA run v0.4.2's own check didn't do).
 ### v0.5.0 (2026-11-24): hooks for a game's own renderer, and Midnight Club built out of tree
@@ -305,35 +302,35 @@ honoured after the sampler), `game_ge_draw` (draw(), just before vk_draw; a drop
 ge_game.h (GeDraw; GeUBO, the uniform block, with `game[4]` where MCLR keeps its traffic fade) and vk_game.h (the Vulkan back end
 exported as `vkg_*`, the VkgFrame/VkgTarget structs, VkgTarget.dsamp). vk.c: ge.frag binding 2 (g_vk_tex2/g_vk_samp2, white until a
 game sets them). psp.mk: game/shaders/ compiled (a game's ge.vert/ge.frag replace the toolkit's), GAME_CFLAGS.
-Generic pieces from mclr-native: none were left to take. Every mclr-only hunk in its shared files (atrac, audio, io, kernel, mpeg,
+Generic pieces from the MCLR port: none were left to take. Every mclr-only hunk in its shared files (atrac, audio, io, kernel, mpeg,
 sys, ui, utility, main, cpu.h) is the pre-merge version of code the toolkit already has newer (rbu's gains, v0.2-v0.4.2), and the rest
 is Midnight Club's; ac9765f and 9d73e4c (headlight cones, mist strips, steam, traffic in the reflections) touched only its own code.
 Regenerate: no (translator and name tables unchanged).
 
 **Proof: Midnight Club: L.A. Remix out of tree** (tests/games/mclr; `check.sh`, runs on a worker with the game's files). Game folder:
-Makefile (citylight.bin copied from mclr-native's committed file into build/), config/ (patches.py: mclr's PATCH_AFTER/ENTRY/JUMP
+Makefile (citylight.bin copied from the MCLR port's committed file into build/), config/ (patches.py: mclr's PATCH_AFTER/ENTRY/JUMP
 tables and 42 HOOKS prototypes, empty extra_entries.txt, game.py), game/ (mclr_disp.c, mclr_ge.c, mclr_settings.c, mclr_vk.c, mclr.c,
-glow.c, citylight.c, mc3_ptx.c, dbg.c and headers, shaders/ ge, glow, scene), all moved unchanged from mclr-native 9d73e4c except:
+glow.c, citylight.c, mc3_ptx.c, dbg.c and headers, shaders/ ge, glow, scene), all moved unchanged from the MCLR port 9d73e4c except:
 the glue where a hook now calls (mclr_ge.c's three draw hooks are the same blocks cut at the hook points; game_ge_snap/apply hold
 GeOp's fields per slot), mclr_vk.c's name map for vk_glow.h/vk_scene.h (vk.c's statics to vk_game.h), and citylight.c's incbin path.
-Reference: mclr-native 9d73e4c with its own Makefile and mipsc.py (check.sh takes `git archive 9d73e4c` of the worker's mclr-native, else a ref-9d73e4c.tar.gz of it placed beside check.sh, never committed: the proof runs used that tarball, as the NVIDIA build PC's copy is at ac9765f).
-- Translation [verified, T7 and the AMD laptop]: 17,945 of 17,945 functions identical; dispatch.c, hle.h, hle_weak.c, image.bin, image.h,
+Reference: the MCLR port 9d73e4c with its own Makefile and mipsc.py (check.sh takes `git archive 9d73e4c` of the MCLR port, else a ref-9d73e4c.tar.gz of it placed beside check.sh, never committed: the proof runs used that tarball, as the NVIDIA build PC's copy is at ac9765f).
+- Translation [verified, the NVIDIA PC and the AMD laptop]: 17,945 of 17,945 functions identical; dispatch.c, hle.h, hle_weak.c, image.bin, image.h,
   report.txt identical; funcs.h differs only by the 42 HOOKS lines (mclr keeps them in cpu.h).
 - Route (runcmp.sh: tools/testrun.sh's keys to free roam, then MCLR_AUTOCRASH=7700,2, --test --headless --secs 150, car watcher):
-  - T7 RTX 4070 [verified: work/t7/20261124-113848]: the maintainer's settings (their settings.ini, 5x, every effect on, 120 Hz races, GE thread),
+  - RTX 4070 [verified: run 20261124-113848]: the maintainer's settings (their settings.ini, 5x, every effect on, 120 Hz races, GE thread),
     a frame every 300 vblanks: 36/36 frames, 224/224 log lines and the watcher's 2 impacts identical. Effects off at 1x (all watchers),
     every 60: 134/134 frames, 168/168 log lines, 47/47 watcher events identical.
-  - the AMD laptop RDNA 3.5 laptop GPU [verified: work/t7/20261124-120709, 20261124-123829]: effects off 134/134 frames, 168/168 lines, 47/47 events identical,
+  - the AMD laptop RDNA 3.5 laptop GPU [verified: run 20261124-120709, 20261124-123829]: effects off 134/134 frames, 168/168 lines, 47/47 events identical,
     0 validation messages. At the maintainer's settings 10/36 frames identical and the draw counts differ by a few dozen per second from vblank
     6780 (vblank, list and flip counts and the impacts identical): mclr's own build differs from itself the same way run to run on
     that card (ref vs ref again: the same 26 frames, 30 count lines), so it is the game's own spread at those settings on RADV
     (GE thread and 120 Hz races), not the toolkit.
-  - T7 RTX 4070 with the validation layer (t7 --vk-validate) [verified: work/t7/20261124-123829, which holds the AMD laptop rerun's log
+  - RTX 4070 with the validation layer [verified: run 20261124-123829, which holds the AMD laptop rerun's log
     too]: the maintainer's settings 36/36 frames, 224/224 lines, 2/2 events; effects off 134/134, 168/168, 47/47; 0 validation messages in all
     four runs. NVIDIA is deterministic at the maintainer's settings here (two runs, both identical), RADV isn't (above).
-- Rock Band Unplugged (tests/games/rbu/check.sh against v0.4.4's 71a5417, T7) [verified: work/t7/20261124-113915]: gen/ identical
+- Rock Band Unplugged (tests/games/rbu/check.sh against v0.4.4's 71a5417, the NVIDIA PC) [verified: run 20261124-113915]: gen/ identical
   (4,582 functions, every file), route 89/89 frames and 100/100 lines, with LOOP_HOOK too; io check 28/28.
-- What MCLA's chat does to move: add the toolkit as a submodule at v0.5.0, take tests/games/mclr's Makefile, config/ and game/ as its
+- What the MCLA port does to move: add the toolkit as a submodule at v0.5.0, take tests/games/mclr's Makefile, config/ and game/ as its
   own (ANTSTATION pointing at the submodule; citylight.bin from its own runtime/), delete its runtime/ and tools/mipsc.py, pspelf.py,
   nid_names.txt, install.py, fntest/insntest/framediff (now the toolkit's), keep its own tools; its MCLR_MONKEY random play becomes
   the toolkit's (random presses, not mostly driving) unless it wants it back through game_test_input. Then its own checks.
@@ -360,7 +357,7 @@ Reference: mclr-native 9d73e4c with its own Makefile and mipsc.py (check.sh take
 - install.py takes the game's config/ first (`install.py CONFIG ISO USERDIR`); the disc identity is the game's.
 - fntest.py: data/bss/scratch addresses come from the program's sections (layout()); for MCLR's ELF they give exactly its
   old constants (0x08bef000, 0x08cc4000, 0x08c2be84) [verified]. The PPSSPP config it starts from: FN_PPSSPP_INI, else
-  mclr-native's work/insnpp copy.
+  the MCLR port's work/insnpp copy.
 - framediff.py: the first frame is `--from N` (MCLR's 7700 was fixed).
 - Run-time entries live in config/extra_entries.txt, the PS2 side's name (rbu had tools/entries.txt).
 - mipsc.py writes no "generated" marker line (eec.py does); the audit spots gen/ by shape.

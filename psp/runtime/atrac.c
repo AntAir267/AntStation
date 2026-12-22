@@ -84,7 +84,7 @@ static void set_data(CPU *c, u32 buf, u32 size, u32 bufsize, int mono) {
     open_codec(a, extra, extralen);
     /* The first fill's part past the last whole packet belongs at the buffer's start, where reading goes on (PPSSPP's WrapLastPacket).
        In MCLR it is longer than the header (176 bytes over 144), so it would cover the first packet: it moves once reading has passed it,
-       before the game may write there (no free space is offered until then). (mclr-native 1db7b9a; rbu moved it here at once.) */
+       before the game may write there (no free space is offered until then). (the MCLR port 1db7b9a; rbu moved it here at once.) */
     a->tail = a->stream && a->loaded > stream_end(a) ? a->loaded - stream_end(a) : 0;
     if (a->snap_len) memcpy(a->snap, HP(buf), a->snap_len);
     TRACE("atrac %d: codec %#x ch %d ba %d file %u data %u..%u samples %u loop %d mono %d buf %#x/%#x read %#x", id, a->codec, a->channels, a->ba, a->filesize, a->data_off, a->data_end, a->total, a->has_loop, mono, buf, bufsize, size);
@@ -199,7 +199,7 @@ void hle_sceAtracDecodeData(CPU *c) {
             if (premain) WR32(premain, remain(a));
             /* a streamed buffer without a whole packet left: "buffer is empty", the answer a game waits on before
                refilling. Burnout Legends' decoder thread retries at once on anything else, so with NO_DATA here it
-               never let the refill run [verified by its chat: runs r10-r12, disassembly 0x08a78580-0x08a7873c];
+               never let the refill run [verified by its port: runs r10-r12, disassembly 0x08a78580-0x08a7873c];
                the code is SCE_ERROR_ATRAC_BUFFER_IS_EMPTY in zmbkilla's psprecomp fork (src/hle/atrac.c) */
             V0 = a->stream ? ERR_BUFFER_EMPTY : ERR_NO_DATA;
             return;

@@ -4,14 +4,14 @@ Konami's Python 2 arcade board is a retail fat PS2 (SCPH-50000) with the network
 USB I/O board (the "Python 210", P2IO) carrying JAMMA, analog inputs, coin mechs and two Dallas security dongles.
 This layer runs Python 2 games on the PS2 core: the EE program is translated with tools/eec.py, the game's own
 IOP modules run on the IOP core, and the Python 2 extras are rebuilt here. First user: Thrill Drive 3 (game code
-D44, the td3-native project; its DESIGN.md "What Python 2 adds over a retail PS2" and "HDD layout" are the
-inventory this plan starts from). Owner: the AntStation chat. Claims are [verified] with the evidence, or [guess].
+D44, the Thrill Drive 3 (TD3) port; its DESIGN.md "What Python 2 adds over a retail PS2" and "HDD layout" are the
+inventory this plan starts from). Claims are [verified] with the evidence, or [guess].
 
 Sources read for this plan:
 - The toolkit as of v0.6.2: runtime/IOP.md, iopcore.h, iop_kernel_libs.c (ioman), iop.c (LOADFILE, FILEIO),
   sif.c (C servers, sif_route_rpc/cmd), pads.h, pad.h, video.c (keyboard merge), ee.h (guest_fn), tools/eec.py,
   the publishing audit (AntTools), ps1/DESIGN.md.
-- td3-native's DESIGN.md and its extracted boot program (`work/extracted/ee_b_0x177140.elf`, Konami's "p2io-boot",
+- the TD3 port's DESIGN.md and its extracted boot program (`work/extracted/ee_b_0x177140.elf`, Konami's "p2io-boot",
   the decrypted copy that sits inside the dump's loader) and the unpacked boot image: import/export tables and
   strings only, read by a script on 2026-11-30. Nothing from them is copied here beyond names and numbers.
 - 987123879113's PCSX2 fork, `pcsx2/USB/usb-python2/` (usb-python2.h/.cpp, devices/acio.*, thrilldrive_handle.cpp,
@@ -108,7 +108,7 @@ padman/sio2man (the toolkit's C PADMAN path answers instead; the core has no SIO
 
 The player gives two folders (settings `hdd_dir`, `plain_dir`):
 - `hdd_dir`: the unpacked partitions, one folder per partition named as on the disk (`PP.KNAC_00001`,
-  `PP.KNAC_00001.00672.D44-JA`, `__common`, `__sysconf`, ...) [verified: td3-native `Unpacked Files/`].
+  `PP.KNAC_00001.00672.D44-JA`, `__common`, `__sysconf`, ...) [verified: the TD3 port `Unpacked Files/`].
 - `plain_dir`: the same tree holding only the files that are encrypted on the disk, already decrypted (app.bin,
   ENTRY.TBL, game.rc, the IRX/ERX files, nvram XML). A file found here wins over `hdd_dir`.
 - Saves: `<share>/hdd/`, the same tree again, written by the layer only. Reads look in saves, then `plain_dir`,
@@ -125,7 +125,7 @@ Behaviour:
 - Files: open/close/read/write/lseek/getstat/dopen/dread/mkdir/remove/rename, PFS-style stat (mode bits, size,
   times from the host file) [guess: the iomanX stat layout; checked against the first calls logged].
 - **Writes**: only below `__common/<mcode>/nvram/` and `__common/<mcode>/raw/` (`raw/gamedata.xml` is a save
-  [verified: td3-native, "binary-XML save"]) and the `_tmp` partition; anything else answers -EACCES and is
+  [verified: the TD3 port, "binary-XML save"]) and the `_tmp` partition; anything else answers -EACCES and is
   logged. A write copies the file into saves first (copy-on-write), then writes there.
 - devctl/ioctl2 on hdd0:/pfs: (free space, partition status, PFS flush): answered with fixed, sensible values
   (40 GB disk, plenty free) and logged [guess: the requests are learnt from the boot program's logged calls].
@@ -241,8 +241,8 @@ Force feedback: |force| / 127 drives the large motor through pads_rumble(0, ...)
 ## Overlays and ERX modules (decision 6)
 
 Images in one TD3 build [verified where noted]: the boot program (ELF: code 0x00100000, data from 0x00196680,
-IOP-module blob at 0x01800000 [td3-native, verified there]); `app.bin`, a "MWo3" overlay at 0x00300000 with a
-plain header file `app.bin.info` [td3-native: magic verified, fields guess]; ERX modules: `p2chk.erx`, `gfx.erx`,
+IOP-module blob at 0x01800000 [the TD3 port, verified there]); `app.bin`, a "MWo3" overlay at 0x00300000 with a
+plain header file `app.bin.info` [the TD3 port: magic verified, fields guess]; ERX modules: `p2chk.erx`, `gfx.erx`,
 `envmap.erx`, `cdtor.erx`, `libp2io.erx` (diagnostics package) and `dlbody.erx` (network update, never run).
 
 eec.py changes (shared tool, used by any game with several images):
@@ -316,19 +316,19 @@ Builds and tests run on the build PCs, never on the maintainer's own laptop. Sta
 
 | stage | content | size | check |
 | --- | --- | --- | --- |
-| 0 | this plan | | review by the AntStation chat and TD3's chat |
+| 0 | this plan | | review by the toolkit and the TD3 port |
 | 1 (now) | runtime/iofs.c with cdrom0: moved onto it; hddfs.c; FILEIO C server through iofs; ioman HLE through iofs (open..lseek as today, plus dopen/dread/getstat/mkdir/remove/rename/mount/umount/devctl) | ~1.1k | hddfs_test on a synthetic tree the test writes (3 partitions, a plain overlay, a save dir): partition list, mount/umount, case-insensitive paths, plain-over-hdd precedence, stat sizes, dopen/dread order, lseek, write allowed in nvram/raw and refused elsewhere (EACCES, source folders untouched by byte compare), copy-on-write then read back, create of `_tmp`; FILEIO RPC round trip through sif.c; **no regression**: tests/iop.mk check (iop_cdvd_test included) and one TXR0/F&F boot route unchanged |
 | 2 (now) | p2io.c, acio.c, dallas.c, sci_thrilldrive.c, p2input.c, p2cfg.c | ~1.2k | p2io_test: escape/unescape round trip over all 256 byte values; a command split over two OUT transfers; garbage before AA; every command's reply bytes against the table above, written out by hand; seq echoed; EP3: bit 1 flips on 100 polls, active-low buttons, analog big-endian, centre 0x7FDF; coin edges (held key counts once); Dallas: both orders accepted, one flipped bit rejected, reply order; ACIO: checksum, node count, calibration follow, belt; rumble called with the scaled force (pads stub). A deliberate change to the toggle and to the escape must make checks fail (mutation run) |
 | 3 (now) | usbd.c, the callback thread | ~0.5k | usbd_test: a hand-made IRX (as iop_cdvd_test's) acting as an LDD: RegisterLdd, probe/connect seen, descriptor scan finds the 3 endpoints, OpenPipe ids, a GET_VERSION OUT/IN round trip through p2io.c, 100 EP3 polls at 3 ms of IOP time each, callbacks on the layer's thread (not interrupt), missing-import list empty for 4-11/13 |
 | 4 (now) | eec.py multi-image + ERX relocation + liberx linking; erx.c; erxinfo.py | ~0.8k | erx_test: an ELF relocatable the test builds in Python (no game code) with each relocation type and an ErXsTuB stub, relocated by eec.py and by erx.c to the same bytes; a two-image toy program translated, cross-image call and indirect call through the range list; insn check unchanged; an existing game's build (TXR0) produces the same dispatch for one image |
 | 5 (waits: plain IRX files) | python2.irx + p2io.irx on the core with usbd and the model | small | harness: both start and return 0, no missing imports, LDD registered, connect called, EP3 polled steadily at 3 ms, p2io's RPC server registered (sid logged); then the boot program's p2io calls once stage 6 runs |
-| 6 (waits: plain boot program, app.bin, ERX) | TD3's boot chain in td3-native: translated images, boot args, LOADFILE from EE buffers, ERX loader hook, netstub | game side + small | boot log: partitions mounted, ENTRY.TBL read, game IRXs on the core, dongle read and accepted, no security error over 10 minutes of attract (toggle bit), first frames; FILEIO/devctl calls each marked [verified] in this file |
+| 6 (waits: plain boot program, app.bin, ERX) | TD3's boot chain in the TD3 port: translated images, boot args, LOADFILE from EE buffers, ERX loader hook, netstub | game side + small | boot log: partitions mounted, ENTRY.TBL read, game IRXs on the core, dongle read and accepted, no security error over 10 minutes of attract (toggle bit), first frames; FILEIO/devctl calls each marked [verified] in this file |
 | 7 | inputs tuning, FFB feel, AV 15/31 kHz output, lamp row, test-menu walk | | scripted route: coin, Start, a race start with wheel and pedals; a second controller plugged in late still drives (GAME-GOALS); keyboard alone works |
 
 Tiers: per change, the stage's own unit test (seconds); before a merge or release, all four unit tests plus
 tests/iop.mk check and one existing game's boot route (TXR0), since iofs and eec.py are shared.
 
-## Changes to the hand-over (proposed, for the AntStation chat's yes)
+## Changes to the hand-over (proposed, for the toolkit's yes)
 
 1. **Writes**: also `__common/<mcode>/raw/` (the game's save lives there) and `_tmp`, and every write goes to a
    save copy in the share folder, never into the player's unpacked tree (a bad write can't damage their copy).
@@ -340,11 +340,11 @@ tests/iop.mk check and one existing game's boot route (TXR0), since iofs and eec
 5. **Dongle files**: both byte orders accepted, both CRCs checked.
 6. Small shared changes outside python2/: runtime/iofs.c, pad_get_state, a video.c key hook, multi-image dispatch.
 
-## Open questions for the Thrill Drive 3 chat
+## Open questions for the Thrill Drive 3 side
 
 1. Plaintext source (TD3 decision 1); and does `-a hdd_nocrypt` read plain files from the partitions as hoped?
 2. Dongle images: the dump's hack skipped the check, so are there real images? If not, Konami's code will need a
-   game-side hook (td3-native config, not the toolkit) that accepts an empty slot.
+   game-side hook (the TD3 port config, not the toolkit) that accepts an empty slot.
 3. nvram: are the XML files encrypted by the EE (avs-nvram) or by kinmdl on the IOP, and in nocrypt mode are they
    read plain? Where is free play set, and what happens on a first boot with no nvram?
 4. kinmdl: which device name does it add, and does anything but encrypted reads go through it?
@@ -361,28 +361,28 @@ tests/iop.mk check and one existing game's boot route (TXR0), since iofs and eec
 ## TD3 answers so far (2026-11-30)
 
 - Question 1, the plaintext source: the maintainer chose Konami's own boot program to decrypt (TD3 route b). The decrypting harness is
-  p2boot's, an EE interpreter that has moved out of td3-native into its own project, p2boot (its own chat,
-  shared by every Python 2 port, never in the toolkit); nothing of it comes into the toolkit.
-- Plain files start with \x7fELF, MWo3 or #!RC [TD3 chat, verified in its notes]; hddfs can tell them apart by that word.
+  the boot runner's, an EE interpreter that has moved out of the TD3 port into its own project
+  (shared by every Python 2 port, never in the toolkit); nothing of it comes into the toolkit.
+- Plain files start with \x7fELF, MWo3 or #!RC [TD3 side, verified in its notes]; hddfs can tell them apart by that word.
 - Self-modifying code: the boot program unpacks encrypted blocks in place before jumping into them (e.g. 0x12ad50).
   If app.bin or its IRXs do the same, the runtime needs an EE interpreter fallback for those blocks (a new PS2 piece;
-  ps1/runtime/interp.c is the model). Not known yet; the TD3 chat checks once it has plaintext and says before anything
+  ps1/runtime/interp.c is the model). Not known yet; the TD3 side checks once it has plaintext and says before anything
   is built.
-- Q6 [TD3 chat, from the boot program's strings]: it names its own partition `PP.KNAC_00001` and the game/system packages
+- Q6 [TD3 side, from the boot program's strings]: it names its own partition `PP.KNAC_00001` and the game/system packages
   `PC.KNAC_00001.00672.%s`, while the dump's folders are `PP.KNAC_00001.00672.*`. hddfs's PC.->PP. fallback (above) is
   therefore the default, not a guess, until the drive image is checked.
 - Q2: no dongle images in the dump. Free play needs no valid dongle, but a dongle must be reported present: with no image
   configured, p2io.c answers DALLAS with a slot present and an all-zero 32-byte data block under a made-up serial and a
   correct CRC8 (our own bytes, nothing of Konami's).
 - Q1: `-a hdd_nocrypt` exists, not yet tried.
-- Q1 answered [TD3 chat, read from the boot program's code, commit 5b0c913 there; not yet run]: every file read checks
+- Q1 answered [TD3 side, read from the boot program's code, commit 5b0c913 there; not yet run]: every file read checks
   the first word (\x7fELF, MWo3, #!RC = plain, at 0x100938) in every boot mode, so plain files never reach the decrypt
   routine. Nocrypt is Konami's development mode (chosen by -k mcode,softid,hwkey with -a hdd -b hdd, or a "develop-mode
   KEY" tag); it also loads the resident module kinmdl, whose device hddfs must offer (name to come). The plain set is
-  made once from the player's own drive by p2boot (its own project; Konami's code, reading the player's own nvram); after
+  made once from the player's own drive by the boot runner (its own project; Konami's code, reading the player's own nvram); after
   that the port, the toolkit and the nocrypt boot hold and need no key.
 - **The maintainer's decision 2026-11-30: the plain set is made once, at install / first launch**, automatically from the player's
-  dump (Konami's own boot program from that dump, run by p2boot, its own project), then every launch boots the plain set.
+  dump (Konami's own boot program from that dump, run by the boot runner), then every launch boots the plain set.
   The runtime therefore needs no EE interpreter for the boot program's self-modifying blocks (only if app.bin or the
   IRXs turn out to have them). Any dump like the maintainer's must work with no player steps.
 
@@ -407,7 +407,7 @@ tests/iop.mk check and one existing game's boot route (TXR0), since iofs and eec
     EIO and log; partition remove/format answer EACCES; ioctl2 answers 0 and logs; devctl codes from ps2sdk's
     hdd-ioctl.h / pfs [guess] with a 40 GB disk, half free.
 - python2/python2.mk (for a game's Makefile) and python2/tests/python2.mk + check.sh (farm checks).
-- **Check** (T7, run folder work/t7/20261130-140656-506, `python2/tests/check.sh`): hddfs test 208 checks, 0
+- **Check** (the NVIDIA PC, run 20261130-140656-506, `python2/tests/check.sh`): hddfs test 208 checks, 0
   failed (synthetic tree; FILEIO through a real SIF bind/call in sif.c over mem.c's EE memory; ioman through a
   hand-made IRX on the IOP core; cdrom0: on a fake disc through ioman); tests/iop.mk check: iop test 70/0,
   iop cdvd test 70/0. The plan's "one TXR0/F&F boot route" was not run for this stage (the brief's check is
@@ -436,7 +436,7 @@ tests/iop.mk check and one existing game's boot route (TXR0), since iofs and eec
   - Coins count on EP3 polls (edges), as the fork.
 - Not done here (stage 7, by the brief): p2input.c (pads.c to cabinet inputs, rumble scaling, auto_coin). The
   model takes a P2Inputs block and calls `p2io_ffb_hook(force)` outside calibration.
-- **Check** (T7, run folder work/t7/20261130-141519-979): p2io test 82 checks, 0 failed (every command's reply
+- **Check** (the NVIDIA PC, run 20261130-141519-979): p2io test 82 checks, 0 failed (every command's reply
   bytes written by hand, split commands, garbage, two commands per transfer, 100 toggles, active-low bits, BE
   analog, coin edges, both dongle orders, flipped bits rejected, ACIO node count / bad checksum / calibration /
   force / belt / identity, closed port, python2.ini); mutation run: heartbeat toggle removed caught (3 checks
@@ -455,7 +455,7 @@ tests/iop.mk check and one existing game's boot route (TXR0), since iofs and eec
   every core reset), so a layer's HLE libraries survive resets.
 - `usbd_replug()` (disconnect, then probe and connect again) exists for tests; the planned P2IO_USB_REPLUG=vblank
   switch is not wired yet (stage 5, when the harness runs the real driver).
-- **Check** (T7, run folder work/t7/20261130-142023-802): usbd test 178 checks, 0 failed (hand-made IRX importing
+- **Check** (the NVIDIA PC, run 20261130-142023-802): usbd test 178 checks, 0 failed (hand-made IRX importing
   usbd 4-11/13 + thbase + intrman, no missing imports; probe/connect on the layer's thread with the driver's gp;
   descriptor scan finds 3 endpoints 0x83/0x81/0x02; pipe ids; GET_VERSION OUT/IN round trip through p2io.c, both
   callbacks at 125 us; control requests; 101 EP3 reports 3 ms of IOP time apart, heartbeat flipping 100 times;
@@ -486,8 +486,8 @@ tests/iop.mk check and one existing game's boot route (TXR0), since iofs and eec
   whole function (a hook); a call, jump, branch or fall-through into an excluded range without a hook fails the
   build naming both addresses. README.md's patches.py section documents it.
 - **python2/tools/erxinfo.py**: lists an ELF's or ERX's export tables and import records.
-- **Checks** (T7):
-  - work/t7/20261130-143310-735 (`python2/tests/check.sh`, the final code): erx check 26 checks, 0 failed (a toy
+- **Checks** (the NVIDIA PC):
+  - run 20261130-143310-735 (`python2/tests/check.sh`, the final code): erx check 26 checks, 0 failed (a toy
     two-image program from erx_make.py, our own bytes: both stubs linked, the module's dispatch range, direct calls
     across images, the hash in erx_table.c; with PATCH_EXCLUDE + hook: the hook is the whole function and nothing
     in the range is translated; without the hook: the build fails naming 00207fe0 -> 00100040; erxinfo's listing);
@@ -495,7 +495,7 @@ tests/iop.mk check and one existing game's boot route (TXR0), since iofs and eec
     bytes (HI16 rounded for a 0x8000 LO16), the main stub links at run time, modB found through guest_ranges, and
     main() runs host(modC(5)) across both images. Same run: hddfs 208/0, p2io 82/0, mutations caught, usbd 178/0,
     iop 70/0, iop cdvd 70/0, every runtime/*.c and python2/runtime/*.c compiled with the game flags, 0 warnings.
-  - work/t7/20261130-143033-169 (`python2/tests/regen_compare.sh fce1282 ...`): F&F and TXR0 translated from their
+  - run 20261130-143033-169 (`python2/tests/regen_compare.sh fce1282 ...`): F&F and TXR0 translated from their
     own folders with eec.py as of fce1282 and with the new one: identical (78 and 18 files); the new output is also
     identical to each game's own gen/ on the NVIDIA build PC; the instruction check's translation (insntest.py build on F&F's
     ELF): identical. The game folders were only read (synced with --also), not written.

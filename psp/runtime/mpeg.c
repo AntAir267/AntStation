@@ -22,10 +22,10 @@ static int reg_video = -1, reg_audio = -1;
 /* Stream sizes from PSMF headers (QueryStreamSize) and the bytes put so far: at the end of the data the last access
    unit has no type-9 NAL after it and is handed out whole. A game may query the next movie's header before the
    current one plays (Burnout Legends: start.pmf, then startB.pmf), and the query names no handle, so the last few
-   sizes are kept and the stream ends when the bytes put reach one of them exactly [verified by its chat: run r5]. */
+   sizes are kept and the stream ends when the bytes put reach one of them exactly [verified by its port: run r5]. */
 static u64 sizes[8]; static int nsizes;
 static u64 bytes_put, end_base;   /* a game may chain movies in one stream (Burnout: start.pmf then startB.pmf, then
-                                     startB again to loop) [verified by its chat: run r8], so each end re-bases the count */
+                                     startB again to loop) [verified by its port: run r8], so each end re-bases the count */
 static int stream_complete(void) {
     u64 b = bytes_put - end_base;
     for (int i = 0; i < 8; i++) if (sizes[i] && b >= sizes[i] && b < sizes[i] + 2048) return 1;
@@ -108,7 +108,7 @@ void hle_sceMpegQueryStreamSize(CPU *c) {
 }
 /* A PSP demuxes only registered streams; data of the others is dropped, so it never holds ring packets. Burnout
    Legends registers only the video and plays the sound from a separate .at3: keeping its audio made the ring look
-   32 packets short at the movie's end forever [verified by its chat: run r3, disassembly at 0x08a65250]. */
+   32 packets short at the movie's end forever [verified by its port: run r3, disassembly at 0x08a65250]. */
 void hle_sceMpegRegistStream(CPU *c) {
     if (reg_video < 0) { reg_video = 0; reg_audio = 0; }
     if (A1 == 0) reg_video = 1; else if (A1 == 1) reg_audio = 1;

@@ -1,6 +1,6 @@
 /* Port settings, saved beside the game's saves (settings.ini). The toolkit's rows are the ones every PSP port has; a game adds its
    own rows at the top through the game_settings_* hooks (game.h), and opens the page with ui_settings from its own options menu or
-   a button (game_buttons). Rows and file as rbu-native's, its lag rows moved to its game folder. A game with a page of its own
+   a button (game_buttons). Rows and file as the RBU port's, its lag rows moved to its game folder. A game with a page of its own
    (MCLR) replaces the four weak functions below (game.h). */
 #define _GNU_SOURCE
 #include "kernel.h"

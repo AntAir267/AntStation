@@ -2,6 +2,7 @@
    DMA6 cases are ps1-tests' dma/otc-test assertions (MIT, Copyright (c) 2020 Jakub Czekanski) written against the
    registers directly; the rest are worked out from psx-spx's register descriptions. */
 #include <math.h>
+#include <unistd.h>
 #include "gpu.h"
 
 static int fails, checks;
@@ -388,7 +389,57 @@ static void gte_hook_checks(void) {
     ps1_precision = 0;
 }
 
-int main(void) {
+/* ---------------------------------------------------------------- CD-ROM */
+static int cd_answer(u8 cmd, const u8 *par, int np, u8 *out, int want_irq) {     /* sends a command; its response's length, or -1 */
+    cdrom_write(0, 0);
+    for (int i = 0; i < np; i++) cdrom_write(2, par[i]);
+    cdrom_write(1, cmd);
+    for (int t = 0; t < 100; t++) {
+        adv(20000);
+        cdrom_write(0, 1);
+        const int irq = (int)cdrom_read(3) & 7;
+        if (!irq) continue;
+        int n = 0;
+        while (cdrom_read(0) & 0x20) { const u8 v = (u8)cdrom_read(1); if (n < 16) out[n++] = v; }
+        cdrom_write(3, 0x1f);
+        cdrom_write(0, 0);
+        if (irq == want_irq) return n;
+    }
+    cdrom_write(0, 0);
+    return -1;
+}
+/* GetlocP: the six answers a console gave in ps1-tests' cdrom/getloc (MIT, Copyright (c) 2020 Jakub Czekanski; its psx.log), on a
+   disc whose lead-out starts where its lines put it (74:00:03 is 03:34:62 into it: 70:25:16), and the edges of the two rules */
+static void cd_checks(const char *dir) {
+    static const struct { u8 at[3], want[5]; } c[] = {
+        {{0x00, 0x01, 0x68}, {0x01, 0x00, 0x00, 0x00, 0x06}}, {{0x00, 0x02, 0x11}, {0x01, 0x01, 0x00, 0x00, 0x11}},
+        {{0x40, 0x00, 0x16}, {0x01, 0x01, 0x39, 0x58, 0x16}}, {{0x00, 0x01, 0x67}, {0x01, 0x00, 0x00, 0x00, 0x07}},
+        {{0x00, 0x00, 0x33}, {0x01, 0x00, 0x00, 0x01, 0x41}}, {{0x74, 0x00, 0x03}, {0xaa, 0x01, 0x03, 0x34, 0x62}},
+        {{0x00, 0x01, 0x74}, {0x01, 0x00, 0x00, 0x00, 0x00}}, {{0x00, 0x02, 0x00}, {0x01, 0x01, 0x00, 0x00, 0x00}},
+        {{0x70, 0x25, 0x15}, {0x01, 0x01, 0x70, 0x23, 0x15}}, {{0x70, 0x25, 0x16}, {0xaa, 0x01, 0x00, 0x00, 0x00}},
+    };
+    char path[1024];
+    snprintf(path, sizeof path, "%s/hw_test_disc_XXXXXX.iso", dir);
+    const int fd = mkstemps(path, 4);                  /* a new name each time: never someone's file */
+    FILE *f = fd >= 0 ? fdopen(fd, "wb") : NULL;                     /* an empty 70:23:16 disc; the file is sparse */
+    const long sectors = 70 * 4500 + 23 * 75 + 16;
+    int made = 0;
+    if (f) { made = !fseek(f, sectors * 2048 - 1, SEEK_SET) && fputc(0, f) == 0; if (fclose(f)) made = 0; }
+    else if (fd >= 0) close(fd);
+    CHECK(made && cd_open(0, path), "the test disc opens: %s", path);
+    for (size_t i = 0; i < sizeof c / sizeof c[0]; i++) {
+        u8 r[16] = { 0 };
+        const u8 *a = c[i].at, *w = c[i].want;
+        const int seek = cd_answer(0x02, a, 3, r, 3) == 1 && cd_answer(0x15, NULL, 0, r, 2) == 1;      /* Setloc, SeekL */
+        const int n = cd_answer(0x11, NULL, 0, r, 3);
+        CHECK(seek && n == 8 && !memcmp(r, w, 5) && !memcmp(r + 5, a, 3),
+              "GetlocP at %02x:%02x:%02x: %d bytes, track %02x index %02x %02x:%02x:%02x on the disc %02x:%02x:%02x, want %02x %02x %02x:%02x:%02x",
+              a[0], a[1], a[2], n, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], w[0], w[1], w[2], w[3], w[4]);
+    }
+    if (fd >= 0) remove(path);
+}
+
+int main(int argc, char **argv) {
     memset(&ps1_cpu, 0, sizeof ps1_cpu);
     ps1_cpu.next_event = INT64_MAX;
     timers_reset();
@@ -401,6 +452,7 @@ int main(void) {
     draw_checks();
     sio_checks();
     gte_hook_checks();
+    cd_checks(argc > 1 ? argv[1] : ".");
     printf("ps1 hw check: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

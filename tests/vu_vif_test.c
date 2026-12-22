@@ -258,12 +258,58 @@ static void vif_run(int n) {
     in_step(n, "normal CL 4 WL 4", 0x0404, 1, 8, 8, 0);
 }
 
+/* Our own cases: MAX/MINI choose by the raw bits (sign and magnitude) and keep them, so small integers held in vf
+   registers and all-ones patterns come out as they went in; the flags stay as they were. The oracle is the list below,
+   written in order from lowest to highest: every pair of its values, both ways round, through every form; the answer is
+   the one further along (MAX) or further back (MINI). Fields a form must not read hold a value that isn't in the list.
+   (vu_prog_check can't show this: translated code and interpreter share the operation.) */
+static void vu_test_minmax(int n) {
+    static const u32 order[] = {0xFFFFFFFFu, 0xBF800000u, 0x80400001u, 0x80000005u, 0x80000003u,
+                                0x00000003u, 0x00000005u, 0x00400001u, 0x3F800000u, 0x7F7FFFFFu, 0x7FFFFFFFu};
+    enum { N = COUNT(order), VEC = 4, IREG = 5 };          /* src: 0-3 a field of vf2, all of vf2, or I */
+    static const struct { const char *name; u32 func; int max, src; } c[] = {
+        {"MAX",   0x2B, 1, VEC}, {"MAXx",  0x10, 1, 0}, {"MAXy",  0x11, 1, 1}, {"MAXz",  0x12, 1, 2}, {"MAXw",  0x13, 1, 3}, {"MAXi",  0x1D, 1, IREG},
+        {"MINI",  0x2F, 0, VEC}, {"MINIx", 0x14, 0, 0}, {"MINIy", 0x15, 0, 1}, {"MINIz", 0x16, 0, 2}, {"MINIw", 0x17, 0, 3}, {"MINIi", 0x1F, 0, IREG},
+    };
+    const u32 unread = 0x40490FDBu, mac = 0x5A3Cu, status = 0x3C5u;      /* flags set, so clearing them shows too */
+    for (int k = 0; k < COUNT(c); k++) {
+        const Pair prog[] = {
+            {0x8000033Cu, (15u << 21) | (2u << 16) | (1u << 11) | (3u << 6) | c[k].func},     /* op.xyzw vf3, vf1, vf2 */
+            {0x8000033Cu, 0x400002FFu}, /* NOP, E */
+            {0x8000033Cu, 0x000002FFu}, /* NOP */
+        };
+        int lanes = 0, wrong = 0; char first[120] = "";
+        for (int i = 0; i < N; i++) for (int j = 0; j < N; j++) {
+            u32 fs[4], ft[4], want[4], got[4], ireg = c[k].src == IREG ? order[j] : unread;
+            for (int e = 0; e < 4; e++) {
+                const int a = (i + e) % N, b = c[k].src == VEC ? (j + 3 * e) % N : j;       /* four different pairs at once */
+                fs[e] = order[a];
+                ft[e] = c[k].src == VEC || c[k].src == e ? order[b] : unread;
+                want[e] = order[c[k].max ? (a > b ? a : b) : (a < b ? a : b)];
+            }
+            vu_load(n, prog, COUNT(prog));
+            VU *v = &g_vu[n];
+            memcpy(&v->vf[1], fs, 16); memcpy(&v->vf[2], ft, 16); memcpy(&v->i, &ireg, 4);
+            v->mac = mac; v->status = status;
+            vu_run(n, 0);
+            memcpy(got, &v->vf[3], 16);
+            for (int e = 0; e < 4; e++) {
+                lanes++;
+                if (got[e] == want[e] && v->mac == mac && v->status == status) continue;
+                if (!wrong++) snprintf(first, sizeof first, "; first: fs=%08x other=%08x expected %08x got %08x mac=%04x status=%03x",
+                                       fs[e], c[k].src == IREG ? ireg : ft[c[k].src == VEC ? e : c[k].src], want[e], got[e], v->mac, v->status);
+            }
+        }
+        result(!wrong && lanes == N * N * 4, "VU%d %s on raw bits: %d of %d lanes wrong%s", n, c[k].name, wrong, lanes, first);
+    }
+}
+
 int main(void) {
     _mm_setcsr((_mm_getcsr() & ~_MM_ROUND_MASK) | _MM_ROUND_TOWARD_ZERO | _MM_FLUSH_ZERO_ON | _MM_DENORMALS_ZERO_ON);
     setvbuf(stdout, NULL, _IOLBF, 0);
     vu_init();
     printf("== VU micro programs ==\n");
-    for (int n = 1; n >= 0; n--) { vu_test1(n); vu_test2(n); vu_test3(n); vu_test4(n); }
+    for (int n = 1; n >= 0; n--) { vu_test1(n); vu_test2(n); vu_test3(n); vu_test4(n); vu_test_minmax(n); }
     printf("== VIF write cycles ==\n");
     vu_init();
     vif_run(0);

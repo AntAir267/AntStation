@@ -1,0 +1,23 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+/* Start-up self-test of the double arithmetic gs_draw.comp relies on (gs_vk.c selftest): for each
+   case (a, b, c) in Data, write ddiv(a, b), fma(a, b, c) and a * b + c (precise: no fusing). The
+   CPU compares them with its own correctly rounded results; if any differ, the GPU GS stays off. */
+#extension GL_ARB_gpu_shader_int64 : require
+layout(local_size_x = 64) in;
+#include "gs_math.glsl"
+layout(std430, set = 0, binding = 5) buffer Data { uint data[]; };
+layout(push_constant) uniform PC { uint count; } pc;
+double rd(uint i) { return packDouble2x32(uvec2(data[i], data[i + 1u])); }
+void wr(uint i, double v) { uvec2 u = unpackDouble2x32(v); data[i] = u.x; data[i + 1u] = u.y; }
+void main() {
+    uint k = gl_GlobalInvocationID.x;
+    if (k >= pc.count) return;
+    uint o = k * 12u;
+    double a = rd(o), b = rd(o + 2u), c = rd(o + 4u);
+    wr(o + 6u, ddiv(a, b));
+    precise double f = fma(a, b, c);   /* precise: GLSL lets a driver split an fma that isn't */
+    wr(o + 8u, f);
+    precise double m = a * b + c;
+    wr(o + 10u, m);
+}

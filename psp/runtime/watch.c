@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-/* Test aid: a guest write watch. Written in rbu-native (game/rbu.c, 2026-11-18) and moved here unchanged
+/* Test aid: a guest write watch. Written in the RBU port (game/rbu.c, 2026-11-18) and moved here unchanged
    apart from its name and prefix, so any PSP game has it. Costs one test per vblank when unset. */
 #include "kernel.h"
 #include "game.h"

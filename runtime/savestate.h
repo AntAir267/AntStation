@@ -3,7 +3,7 @@
    tests that start near the interesting part of a game. Guest-level only: no host pointers, no
    fibers. Each part of the machine registers a chunk; a chunk this build doesn't know is skipped,
    and a part whose chunk is missing stays at its reset state.
-   AntStation chat, 2026-11-25.
+   2026-11-25.
 
    File: "ANTSTATE" (8 bytes), u32 format version, u32 chunk count, 32-byte SHA-256 of the game
    program, 16-byte toolkit version (VERSION, zero-padded); then chunks: 8-byte tag (zero-padded),

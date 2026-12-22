@@ -17,6 +17,7 @@
 #include <string.h>
 #include "kernel.h"
 #include "gs.h"
+#include "gs_vk.h"
 
 GsState g_gs;
 u8 g_gs_mem[GS_MEM_SIZE] __attribute__((aligned(64)));
@@ -75,6 +76,23 @@ __attribute__((constructor)) static void build_tables(void) {
             off4[y][x] = (u32)((column * 64 + block * 256 + kColumnWord[table][wy & 1][wx & 7] * 4) * 2) + nibble;
         }
     g_gs.cbp0 = g_gs.cbp1 = ~0u;
+}
+
+/* The tables for the Vulkan GS (gs_vk.c), one array: off32, offz32, off16, off16s, offz16, offz16s,
+   off8, off4, in that order (offsets the shaders' gs_common.glsl names). */
+const u32 *gs_swizzle_tables(size_t *bytes) {
+    static u32 all[2048 * 2 + 4096 * 4 + 8192 + 16384];
+    u32 *p = all;
+    memcpy(p, off32, sizeof off32); p += 2048;
+    memcpy(p, offz32, sizeof offz32); p += 2048;
+    memcpy(p, off16, sizeof off16); p += 4096;
+    memcpy(p, off16s, sizeof off16s); p += 4096;
+    memcpy(p, offz16, sizeof offz16); p += 4096;
+    memcpy(p, offz16s, sizeof offz16s); p += 4096;
+    memcpy(p, off8, sizeof off8); p += 8192;
+    memcpy(p, off4, sizeof off4);
+    *bytes = sizeof all;
+    return all;
 }
 
 #define WRAP(a) ((a) & (GS_MEM_SIZE - 1))
@@ -183,12 +201,27 @@ static void xf_next(u32 rrw, u32 rrh) {
     }
 }
 
+/* the Vulkan GS gets a call's pixels in one go (gs_xfer_write) */
+static u32 vk_vals[4096], vk_n, vk_start;
+static void vk_flush_pixels(void) {
+    if (!vk_n) return;
+    u64 buf = g_gs.bitbltbuf, pos = g_gs.trxpos;
+    gsvk_write((u32)(buf >> 32) & 0x3fffu, (u32)(buf >> 48) & 0x3fu, (u32)(buf >> 56) & 0x3fu,
+               (u32)(pos >> 32) & 0x7ffu, (u32)(pos >> 48) & 0x7ffu, (u32)g_gs.trxreg & 0xfffu, vk_start, vk_vals, vk_n);
+    vk_n = 0;
+}
+
 static void put_pixel(u32 value) {
     u64 buf = g_gs.bitbltbuf, pos = g_gs.trxpos, reg = g_gs.trxreg;
     u32 dbp = (u32)(buf >> 32) & 0x3fffu, dbw = (u32)(buf >> 48) & 0x3fu, dpsm = (u32)(buf >> 56) & 0x3fu;
     u32 dsax = (u32)(pos >> 32) & 0x7ffu, dsay = (u32)(pos >> 48) & 0x7ffu;
     u32 rrw = (u32)reg & 0xfffu, rrh = (u32)(reg >> 32) & 0xfffu;
-    gs_write_pixel(dpsm, dbp, dbw, (dsax + xf.x) & 0x7ffu, (dsay + xf.y) & 0x7ffu, value);
+    if (g_gsvk) {
+        if (vk_n == sizeof vk_vals / 4) vk_flush_pixels();
+        if (!vk_n) vk_start = xf.y * rrw + xf.x;
+        vk_vals[vk_n++] = value;
+    }
+    if (g_gsvk != 1) gs_write_pixel(dpsm, dbp, dbw, (dsax + xf.x) & 0x7ffu, (dsay + xf.y) & 0x7ffu, value);
     xf_next(rrw, rrh);
 }
 
@@ -212,6 +245,8 @@ static void local_copy(void) {
     u32 ssax = (u32)pos & 0x7ffu, ssay = (u32)(pos >> 16) & 0x7ffu;
     u32 dsax = (u32)(pos >> 32) & 0x7ffu, dsay = (u32)(pos >> 48) & 0x7ffu, dir = (u32)(pos >> 59) & 3u;
     u32 rrw = (u32)reg & 0xfffu, rrh = (u32)(reg >> 32) & 0xfffu;
+    if (g_gsvk) gsvk_copy(sbp, sbw, spsm, ssax, ssay, dbp, dbw, dpsm, dsax, dsay, rrw, rrh, dir);
+    if (g_gsvk == 1) return;
     for (u32 j = 0; j < rrh; j++) {
         u32 y = (dir & 2) ? rrh - 1 - j : j;
         for (u32 i = 0; i < rrw; i++) {
@@ -223,7 +258,9 @@ static void local_copy(void) {
 }
 
 void gs_xfer_start(void) {
+    gsvk_init();
     u32 dir = (u32)g_gs.trxdir & 3u;
+    if (dir == 1 && g_gsvk == 1) gsvk_sync();      /* local -> host reads the CPU's copy: bring it up to date */
     u32 rrw = (u32)g_gs.trxreg & 0xfffu, rrh = (u32)(g_gs.trxreg >> 32) & 0xfffu;
     memset(&xf, 0, sizeof xf);
     if (!rrw || !rrh) return;
@@ -233,7 +270,12 @@ void gs_xfer_start(void) {
     xf.dir = (int)dir;
 }
 
+static void xfer_write(const u8 *data, u32 bytes);
 void gs_xfer_write(const u8 *data, u32 bytes) {
+    xfer_write(data, bytes);
+    if (g_gsvk) vk_flush_pixels();
+}
+static void xfer_write(const u8 *data, u32 bytes) {
     if (!xf.active || xf.dir != 0) return;
     u32 bits = gs_bits_per_pixel((u32)(g_gs.bitbltbuf >> 56) & 0x3fu);
     if (bits == 24) {
@@ -301,6 +343,9 @@ void gs_load_clut(u64 tex0) {
     }
     u32 cpsm = (u32)(tex0 >> 51) & 0xfu, csm = (u32)(tex0 >> 55) & 1u, csa = (u32)(tex0 >> 56) & 0x1fu;
     int eight = psm == PSMT8 || psm == PSMT8H;
+    gsvk_init();
+    if (g_gsvk) gsvk_clut(cbp, cpsm, csm, csa, eight, (u32)g_gs.texclut);
+    if (g_gsvk == 1) return;
     u32 entries = eight ? 256u : 16u;
     int c32 = cpsm == PSMCT32 || cpsm == PSMCT24;
     u32 rpsm = c32 ? PSMCT32 : cpsm == PSMCT16S ? PSMCT16S : PSMCT16;

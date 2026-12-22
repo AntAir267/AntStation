@@ -7,6 +7,7 @@
      Copyright (c) 2026 exoteric33
    (licence text in LICENSES/LICENSE.ps2-native-recomp). */
 #pragma once
+#include <stddef.h>
 #include "ee.h"
 
 #define GS_MEM_SIZE (4u << 20)
@@ -55,6 +56,7 @@ int gs_xfer_active(void);
 void gs_load_clut(u64 tex0);                    /* TEX0/TEX2 written: CLD decides whether to load */
 u32 gs_clut_color(u32 cpsm, u32 index);         /* raw CLUT entry (32-bit, or 16-bit for CT16/CT16S) */
 void gs_mem_reset(void);
+const u32 *gs_swizzle_tables(size_t *bytes);  /* for the Vulkan GS (gs_vk.c) */
 
 /* gs_raster.c */
 void gs_draw(const GsVertex *v, int count);     /* one primitive of g_gs.prim's type */

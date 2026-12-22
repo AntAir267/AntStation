@@ -30,6 +30,18 @@ int movie_active(void) { return 0; }
 int giflog_on(void) { return 0; }                     /* PS2_GIFLOG lives in dmac.c */
 u32 g_vu1_entry; u64 g_vu1_prog; int g_vu1_bad; FILE *g_vu1_trace_fp;   /* gs.c's VU1 shard probes (vu1.c) */
 void vu1_trace_arm(u64 prog, u32 entry) { (void)prog; (void)entry; }
+/* the Vulkan GS (gs_vk.c) isn't linked here: the software GS only */
+int g_gsvk;
+void gsvk_init(void) {}
+void gsvk_sync(void) {}
+void gsvk_upload(void) {}
+int gsvk_check_each(void) { return 0; }
+const u8 *gsvk_gpu_mem(void) { return 0; }
+void gsvk_draw(const u32 *a, const u32 *b, u32 *c, u32 d, u32 e, u32 f, u32 g) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; }
+void gsvk_write(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 g, const u32 *h, u32 i) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i; }
+void gsvk_copy(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 g, u32 h, u32 i, u32 j, u32 k, u32 l, u32 m) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i; (void)j; (void)k; (void)l; (void)m; }
+void gsvk_clut(u32 a, u32 b, u32 c, u32 d, int e, u32 f) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; }
+void gsvk_draw_rows(const u32 *a, const u32 *b, const u32 *c, int d) { (void)a; (void)b; (void)c; (void)d; }
 _Noreturn void fatal(const char *fmt, ...) { va_list ap; va_start(ap, fmt); vprintf(fmt, ap); va_end(ap); putchar('\n'); exit(1); }
 
 static int fails, checks;

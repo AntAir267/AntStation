@@ -40,7 +40,8 @@ PS1_RUNTIME = main mem hw dma gpu gpu_sw gpu_vk video sio card cdrom xa mdec spu
 PS1_OBJS = $(foreach f,$(PS1_RUNTIME),$(BUILD)/ps1/$(f).o) $(BUILD)/ps1/pads.o $(BUILD)/ps1/hang.o $(BUILD)/anttools/ant_vk.o $(BUILD)/anttools/ant_vk_cache.o $(BUILD)/anttools/ant_png.o $(BUILD)/anttools/ant_path.o $(BUILD)/anttools/ant_wav.o
 PS1_LIBS = -lpthread -lm -lvulkan -L$(SDL3)/lib -lSDL3 -Wl,-rpath,$(SDL3)/lib
 PS1_HDRS = $(wildcard $(PS1)/runtime/*.h)
-JOBS    ?= $(or $(T7_JOBS),4)
+-include $(PS1)/../tests/local.mk
+JOBS    ?= 4
 
 # overlays (OVL_DIR): translated one by one, then their outside targets become entries of the EXE (cross-image pass)
 OVL_DIR ?=
