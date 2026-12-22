@@ -25,6 +25,7 @@
 #include <pthread.h>
 #include <time.h>
 #include "ps1.h"
+#include "../../runtime/hang.h"
 #include "game.h"
 #include "vk_ps1.h"
 
@@ -147,6 +148,7 @@ static void capture(void) {
 void ps1_field(void) {
     if (cap_dir && cap_every && ps1_frames % cap_every == 0) capture();
     video_field();
+    hang_progress(gpu_progress());
     game_field(&ps1_cpu);
     ps1_prof_field();
     if (stats_every && ps1_frames % stats_every == 0) stats(ps1_log ? ps1_log : stderr);
@@ -223,6 +225,7 @@ static void *run(void *arg) {
         c->next_event = INT64_MAX;
         timers_reset();
         video_init(want_headless, dump_dir, dump_every);
+        hang_start();
         ps1_headless = video_headless();
         spu_init();
         bios_init();

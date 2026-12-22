@@ -11,6 +11,7 @@
 #include "pad.h"
 #include "game.h"
 #include "ant_util.h"
+#include "hang.h"
 
 int g_log_level = 1;
 long g_max_frames, g_bt_frame;                 /* --frames N: exit after N VBLANKs (scripted runs) */
@@ -92,5 +93,6 @@ int main(int argc, char **argv) {
     if (g_game.init) g_game.init();
     ee_float_mode();
     k_init(GUEST_ENTRY);
+    hang_start();
     k_run();
 }

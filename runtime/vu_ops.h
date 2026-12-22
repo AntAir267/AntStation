@@ -155,9 +155,7 @@ static inline void set_flags(Run *r, int dest, const float *res, const u32 *ovf)
 /* ------------------------------------------------------------------------- upper ops */
 typedef struct Upper { int write; int fd; int acc; int dest; float res[4]; } Upper;
 
-/* out of line: inlining these into every translated pair made one huge function per program
-   that took clang -O2 over 10 minutes; per-op code from vuc.py is the planned speed-up */
-static __attribute__((noinline)) void upper(Run *r, u32 w, Upper *u) {
+static inline __attribute__((always_inline)) void upper_body(Run *r, u32 w, Upper *u) {
     VU *v = r->v;
     int dest = (w >> 21) & 15, ft = (w >> 16) & 31, fs = (w >> 11) & 31, fd = (w >> 6) & 31, bc = w & 3;
     u32 f = w & 63;
@@ -252,14 +250,26 @@ static __attribute__((noinline)) void upper(Run *r, u32 w, Upper *u) {
     float res[4]; u32 ovf[4] = {0};
     memcpy(res, acc ? v->acc.f : v->vf[fd].f, 16);
     for (int e = 0; e < 4; e++) if (dest & (8 >> e)) {
+        if (base == 4 || base == 5) {   /* MAX/MINI: the raw bits compared as sign-magnitude integers, the
+                                           chosen operand's raw bits kept (denormals and integers held in vf
+                                           registers come out as they went in), ties (+0/-0) to the first
+                                           operand; no flags. As ps2-native-recomp's fpu.hpp vu_max/vu_min
+                                           (MIT; Tekken 5 builds GIF tags with MAXi on small integers) and
+                                           Play!'s VUShared MAX_base/MINI_base [verified: both read 2026-11-30] */
+            u32 bs = fbits(v->vf[fs].f[e]);
+            u32 bt = fbits(kind == 0 ? v->vf[ft].f[e] : kind == 1 ? v->vf[ft].f[bc] : kind == 2 ? v->q : v->i);
+            s32 ks = (bs & 0x80000000u) ? -(s32)(bs & 0x7fffffffu) : (s32)(bs & 0x7fffffffu);
+            s32 kt = (bt & 0x80000000u) ? -(s32)(bt & 0x7fffffffu) : (s32)(bt & 0x7fffffffu);
+            u32 pick = (base == 4 ? ks >= kt : ks <= kt) ? bs : bt;
+            memcpy(&res[e], &pick, 4);
+            continue;
+        }
         double x;
         switch (base) {
         case 0: x = (double)s[e] + t[e]; break;
         case 1: x = (double)s[e] - t[e]; break;
         case 2: x = (double)a[e] + (double)(s[e] * t[e]); break;
         case 3: x = (double)a[e] - (double)(s[e] * t[e]); break;
-        case 4: x = s[e] > t[e] ? s[e] : t[e]; break;           /* MAX/MINI: no flags */
-        case 5: x = s[e] < t[e] ? s[e] : t[e]; break;
         default: x = (double)s[e] * t[e]; break;
         }
         float y = (float)x;
@@ -321,7 +331,7 @@ static inline float efu(int op, const float *s, int fsf, float *latency) {
 }
 
 /* returns: 0 go on, 1 branch taken (target in *to) */
-static __attribute__((noinline)) int lower(Run *r, u32 w, u32 *to) {
+static inline __attribute__((always_inline)) int lower_body(Run *r, u32 w, u32 *to) {
     VU *v = r->v;
     u32 op = w >> 25;
     int dest = (w >> 21) & 15, it = (w >> 16) & 31, is = (w >> 11) & 31, id = (w >> 6) & 31;
@@ -492,6 +502,15 @@ static __attribute__((noinline)) int lower(Run *r, u32 w, u32 *to) {
 
 
 /* one instruction pair, as the interpreter runs it; returns 1 when the program ends */
+/* The interpreter's decoders: one out-of-line copy each. Translated programs (tools/vuc.py) call one
+   small function per distinct instruction word instead (up_XXXXXXXX / lw_XXXXXXXX), each the body
+   above with its word a constant, so clang folds the decoding away; inlining the bodies into every
+   pair of one big program function had taken clang over 10 minutes. */
+typedef void (*UpFn)(Run *r, Upper *u);
+typedef int (*LwFn)(Run *r, u32 *to);
+static __attribute__((noinline, unused)) void upper(Run *r, u32 w, Upper *u) { upper_body(r, w, u); }
+static __attribute__((noinline, unused)) int lower(Run *r, u32 w, u32 *to) { return lower_body(r, w, to); }
+
 /* vf_use per micro-memory pair, cached: a pair's register usage changes only when its instruction
    words do (MPG), so the key is the words themselves [profile 2026-11-30: vf_use was 5.7% of F&F's
    race]. One cache per VU per translation unit. */
@@ -505,7 +524,7 @@ static inline const VfUse *vf_use_cached(int n, u32 pc, u32 lo, u32 hi) {
 /* tests/vu_prog_check --state: one line per pair, the same for translated and interpreted runs */
 void vu_trace_line(const Run *r, u32 pc, u32 lo, u32 hi);
 #endif
-static inline __attribute__((always_inline)) int vu_pair(Run *r, u32 lo, u32 hi, u32 *pc, u32 *npc, int *ending, u32 mmask) {
+static inline __attribute__((always_inline)) int vu_pair(Run *r, u32 lo, u32 hi, u32 *pc, u32 *npc, int *ending, u32 mmask, UpFn upf, LwFn lwf) {
     VU *v = r->v;
 #ifdef VU_TRACE
     vu_trace_line(r, *pc, lo, hi);
@@ -517,10 +536,10 @@ static inline __attribute__((always_inline)) int vu_pair(Run *r, u32 lo, u32 hi,
     q_tick(r);
     u32 clip_before = r->cur_clip;
     Upper u;
-    upper(r, hi, &u);
+    if (upf) upf(r, &u); else upper(r, hi, &u);
     u32 to = 0; int taken = 0;
     if (hi & 0x80000000u) { v->i = bitsf(lo); vi_history(r, -1, 0, 0); }   /* I bit: the lower word is the I register */
-    else taken = lower(r, lo, &to);
+    else taken = lwf ? lwf(r, &to) : lower(r, lo, &to);
     if (u.write) {
         float *d = u.acc ? v->acc.f : (u.fd ? v->vf[u.fd].f : NULL);
         if (d) for (int e = 0; e < 4; e++) if (u.dest & (8 >> e)) d[e] = u.res[e];

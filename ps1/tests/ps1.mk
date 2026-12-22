@@ -98,7 +98,7 @@ $(RUNNER): $(wildcard ps1/runtime/*.c ps1/runtime/*.h) ps1/ps1.mk
 	$(MAKE) -f ps1/ps1.mk PS1=ps1 BIN=ps1run BUILD=$(OUT)/run EXE= CC=$(CC) PY=$(PY)
 SDL3 = third_party/sdl3
 RT_LIBS = -lpthread -lm -lvulkan -L$(SDL3)/lib -lSDL3 -Wl,-rpath,$(abspath $(SDL3))/lib
-HW_SRC = $(foreach f,mem hw dma gpu gpu_sw gpu_vk video sio card cdrom xa mdec spu bios interp gte weak prof ovl no_program,ps1/runtime/$(f).c) runtime/pads.c \
+HW_SRC = $(foreach f,mem hw dma gpu gpu_sw gpu_vk video sio card cdrom xa mdec spu bios interp gte weak prof ovl no_program,ps1/runtime/$(f).c) runtime/pads.c runtime/hang.c \
          $(foreach f,vk/ant_vk vk/ant_vk_cache util/ant_png util/ant_path util/ant_wav,$(ANTTOOLS)/$(f).c)
 # the Vulkan renderer's shader headers for the unit-check builds
 SH_INC = $(OUT)/inc

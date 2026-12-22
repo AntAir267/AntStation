@@ -6,6 +6,7 @@
 __attribute__((weak)) void video_init(int headless, const char *dump_dir, int dump_every) { (void)headless; (void)dump_dir; (void)dump_every; }
 __attribute__((weak)) void video_pump(void) {}
 __attribute__((weak)) void movie_vsync(void) {}
+__attribute__((weak)) int movie_active(void) { return 0; }
 __attribute__((weak)) void gs_vsync(void) {}
 /* GS -> EE readback (BITBLTBUF local -> host) through VIF1: zeros until the GS exists */
 __attribute__((weak)) u32 gif_read_local(u8 *dst, u32 qwc) { memset(dst, 0, (size_t)qwc * 16); return qwc; }

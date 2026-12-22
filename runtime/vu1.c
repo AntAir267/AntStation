@@ -111,7 +111,7 @@ void vu_interp_from(Run *r, u32 pc, u32 npc, int ending) {
         static int told;
         if (r->steps >= 4000000 - 48 && !told) LOG("VU%d runaway pc %04x: %08x %08x", v->n, pc, hi, lo);
         if (g_vu1_trace_fp && v->n == 1) vu1_trace_pair(r, pc, lo, hi);
-        if (vu_pair(r, lo, hi, &pc, &npc, &ending, mmask)) break;
+        if (vu_pair(r, lo, hi, &pc, &npc, &ending, mmask, NULL, NULL)) break;
         if (++r->steps > 4000000) {
             LOG("VU%d: program ran 4M pairs without ending", v->n);
             if (!told) {

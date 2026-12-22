@@ -41,6 +41,7 @@ void gpu_gp1(u32 w);
 u32 gpu_dma_read(void);
 void gpu_vblank(void);
 double gpu_cycles_per_dot(void);         /* timer 0's dot clock source */
+u64 gpu_progress(void);
 void gpu_stats(FILE *f);
 extern u16 gpu_vram[1024 * 512];
 

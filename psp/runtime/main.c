@@ -3,6 +3,7 @@
 #include "kernel.h"
 #include "image.h"
 #include "ant_util.h"
+#include "../../runtime/hang.h"
 #include <sys/mman.h>
 #include <asm/prctl.h>
 #include <sys/syscall.h>
@@ -134,6 +135,7 @@ int main(int argc, char **argv) {
     util_set_save(save);
     k_init();
     disp_init();
+    hang_start();
     k_run();
 }
 

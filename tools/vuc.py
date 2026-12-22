@@ -8,7 +8,8 @@ table runtime/vu1.c looks programs up in (by an FNV-1a hash of the program's byt
 memory, checked when an MPG upload changes it). Programs come from the ELF's .DVP overlay table
 (GCC/SN builds, e.g. F&F); other ELFs give an empty table and the interpreter runs everything.
 
-Every pair calls vu_pair() from runtime/vu_ops.h with its two instruction words as constants,
+Every pair calls vu_pair() from runtime/vu_ops.h with its two instruction words as constants and
+the small up_/lw_ functions made for those words (the decoders, folded per word),
 so the semantics are the interpreter's exactly and the compiler folds the decoding away. Every
 pair gets a label; after a pair whose predecessor can't branch, the next pc is known and the
 code goes straight on; otherwise a switch on pc picks the label. A pc outside the program
@@ -68,7 +69,8 @@ def program_c(name, start, img, mmask):
                'case 0x%x: goto P%04x;' % (addr(k), addr(k)) for k in range(n))]
     for k, (lo, hi) in enumerate(pairs):
         a = addr(k)
-        out.append('P%04x: if (vu_pair(r, 0x%08xu, 0x%08xu, &pc, &npc, &ending, mmask)) return 1;' % (a, lo, hi))
+        lw = 'NULL' if hi & 0x80000000 else 'lw_%08x' % lo
+        out.append('P%04x: if (vu_pair(r, 0x%08xu, 0x%08xu, &pc, &npc, &ending, mmask, up_%08x, %s)) return 1;' % (a, lo, hi, hi, lw))
         out.append('    if (++r->steps > 4000000) { LOG("VU1: program %s ran 4M pairs without ending"); return 1; }' % name)
         prev_can_branch = k > 0 and is_branch(*pairs[k - 1])
         if not prev_can_branch and k + 1 < n:
@@ -112,6 +114,16 @@ def main():
         print('vuc: no VU programs found in the ELF; the interpreter runs everything')
         return
     parts = [GEN_MARK, '#include "vu_ops.h"\n']
+    # one small function per distinct instruction word: the decoders with the word a constant
+    ups, lws = set(), set()
+    for name, start, img in progs:
+        for k in range(len(img) // 8):
+            lo, hi = struct.unpack_from('<II', img, k * 8)
+            ups.add(hi)
+            if not hi & 0x80000000:
+                lws.add(lo)
+    parts.append('\n'.join('static void up_%08x(Run *r, Upper *u) { upper_body(r, 0x%08xu, u); }' % (w, w) for w in sorted(ups)))
+    parts.append('\n'.join('static int lw_%08x(Run *r, u32 *to) { return lower_body(r, 0x%08xu, to); }' % (w, w) for w in sorted(lws)) + '\n')
     rows = []
     for name, start, img in progs:
         parts.append(program_c(name, start, img, 0x3fff) + '\n')

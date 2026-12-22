@@ -320,6 +320,8 @@ void gpu_display(GpuDisplay *d) {
     d->pal = pal;
 }
 
+/* changes whenever the game draws, fills, uploads or swaps (the hang watch) */
+u64 gpu_progress(void) { return n_cmd[1] + n_cmd[2] + n_cmd[3] + n_fill + n_copy + n_vram_up + n_disp_start; }
 void gpu_stats(FILE *f) {
     fprintf(f, "gpu: %llu GP0 words; polygons %llu, lines %llu, rectangles %llu, env/misc %llu+%llu; fills %llu, "
                "VRAM->VRAM %llu, CPU->VRAM %llu (%llu pixels), VRAM->CPU %llu; GP1 %llu (display starts %llu), GPU IRQs %llu; %llu pixels drawn; "

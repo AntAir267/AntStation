@@ -1,6 +1,7 @@
 /* Display and controller. */
 #define _GNU_SOURCE
 #include <math.h>
+#include "../../runtime/hang.h"
 #include "kernel.h"
 #include "vk.h"
 #include "ui.h"
@@ -146,6 +147,7 @@ u64 vblank_period(void) { return game_vblank_period(); }
 void disp_vblank(void) {
     { extern void watch_tick(void); watch_tick(); }
     game_vblank();
+    hang_progress(ge_ndraws() + flips);      /* the hang watch (runtime/hang.c) */
     /* <prefix>WATCH_ADDR=a,b,...: log each change of these guest words, for tests */
     { static u32 wa[8], wv[8]; static int nw = -1, logs;
       if (nw < 0) { nw = 0; const char *e = genv("WATCH_ADDR"); while (e && *e && nw < 8) { wa[nw] = (u32)strtoul(e, (char **)&e, 0); wv[nw] = 0; nw++; if (*e == ',') e++; } }

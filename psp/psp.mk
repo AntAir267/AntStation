@@ -28,7 +28,7 @@ RTFLAGS  = -O2 -g -fno-strict-aliasing -fwrapv -fno-math-errno -ffp-contract=off
 GEN_SRC  = $(wildcard gen/*.c)
 GEN_OBJ  = $(GEN_SRC:gen/%.c=$(O)/gen/%.o)
 RT_SRC  := $(wildcard $(PSP)/runtime/*.c)
-RT_OBJ  := $(RT_SRC:$(PSP)/runtime/%.c=$(O)/rt/%.o) $(O)/anttools/ant_vk.o $(O)/anttools/ant_vk_cache.o $(O)/anttools/ant_png.o $(O)/anttools/ant_path.o
+RT_OBJ  := $(RT_SRC:$(PSP)/runtime/%.c=$(O)/rt/%.o) $(O)/rt/hang.o $(O)/anttools/ant_vk.o $(O)/anttools/ant_vk_cache.o $(O)/anttools/ant_png.o $(O)/anttools/ant_path.o
 GAME_SRC := $(wildcard game/*.c)
 GAME_OBJ := $(GAME_SRC:game/%.c=$(O)/game/%.o)
 LIBS    ?= -lm -lpthread -lvulkan -L$(PSP_THIRD)/ffmpeg-rel/lib -lavcodec -lavutil -L$(PSP_THIRD)/sdl3/lib -lSDL3 -Wl,-rpath,$(PSP_THIRD)/sdl3/lib $(LIBEXTRA)
@@ -47,6 +47,9 @@ gen/stamp: $(ELF) $(PSP)/tools/mipsc.py $(PSP)/tools/pspelf.py $(PSP)/tools/nid_
 $(O)/gen/%.o: gen/%.c gen/funcs.h $(PSP)/runtime/cpu.h
 	@mkdir -p $(O)/gen
 	$(CC) $(GENFLAGS) -c $< -o $@
+$(O)/rt/hang.o: $(PSP)/../runtime/hang.c $(PSP)/../runtime/hang.h
+	@mkdir -p $(O)/rt
+	$(CC) $(RTFLAGS) -c -o $@ $<
 $(O)/rt/%.o: $(PSP)/runtime/%.c $(wildcard $(PSP)/runtime/*.h) gen/hle.h gen/image.h
 	@mkdir -p $(O)/rt
 	$(CC) $(RTFLAGS) -c $< -o $@

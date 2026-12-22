@@ -147,8 +147,27 @@ int main(int argc, char **argv) {
                 snap(&b);
                 char why[96] = "";
                 runs++;
-                if (!handled) { bad++; if (fails++ < 20) printf("FAIL %s entry %04x: not handled\n", name, e); }
-                else if (differ(&a, &b, why)) { bad++; if (fails++ < 20) printf("FAIL %s entry %04x trial %d: %s\n", name, e, t, why); }
+                const int differs = handled && differ(&a, &b, why);
+                if (!handled || differs) {
+                    bad++;
+                    if (fails++ < 20) {
+                        if (!handled) printf("FAIL %s entry %04x: not handled\n", name, e);
+                        else printf("FAIL %s entry %04x trial %d: %s\n", name, e, t, why);
+                    }
+                    const char *sd = getenv("VPC_SAVE_FAILS");   /* the trial's start state, for --state */
+                    if (sd) {
+                        char fp[4096];
+                        const int fits = snprintf(fp, sizeof fp, "%s/fail_%s_%04x_%d.bin", sd, name, e, t) < (int)sizeof fp;
+                        FILE *ff = fits ? fopen(fp, "wb") : NULL; u32 ee = e;
+                        int saved = 0;
+                        if (ff) {
+                            saved = fwrite(v->micro, 1, v->micro_size, ff) == v->micro_size && fwrite(base.data, 1, 16384, ff) == 16384 &&
+                                    fwrite(&base.v, 1, sizeof base.v, ff) == sizeof base.v && fwrite(&ee, 4, 1, ff) == 1;
+                            if (fclose(ff)) saved = 0;
+                        }
+                        if (!saved) printf("can't write %s\n", fp);
+                    }
+                }
                 else ok++;
             }
         }

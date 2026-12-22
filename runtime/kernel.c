@@ -13,6 +13,7 @@
 #include <sys/time.h>
 #include <signal.h>
 #include "kernel.h"
+#include "hang.h"
 #include "iop.h"
 static void prof_tick(long frame);      /* PS2_PROF, below */
 #include "pad.h"
@@ -287,6 +288,11 @@ static void deliver(void) {
         }
         iop_core_run();                 /* the IOP core catches up once per frame too */                     /* GS: present the frame the CRTC shows (the GS chat's gs code) */
         movie_vsync();
+        {   /* the hang watch: new drawing, a new display address or a movie playing (hang.c) */
+            extern u64 g_gs_kicks, g_gs_flips; extern int movie_active(void); static u64 movie_vblanks;
+            if (movie_active()) movie_vblanks++;
+            hang_progress(g_gs_kicks + g_gs_flips + movie_vblanks);
+        }
         pad_vsync();
         k_irq_raise(2);
         vblank_end_pending = 1; vblank_end_us = now + 1400;

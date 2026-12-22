@@ -37,7 +37,7 @@ endif
 PS1_CFLAGS = $(OPT) $(PS1_DEFS) -g -fno-strict-aliasing -fwrapv $(WARN) -I$(PS1)/runtime -I$(SDL3)/include -I$(BUILD)/inc -I$(ANTTOOLS)/vk -I$(ANTTOOLS)/util
 GEN_CFLAGS = $(OPT) $(PS1_DEFS) -g -fno-strict-aliasing -fwrapv $(WARN) -Wno-unused-variable -Wno-tautological-compare -I$(PS1)/runtime -I$(GEN)
 PS1_RUNTIME = main mem hw dma gpu gpu_sw gpu_vk video sio card cdrom xa mdec spu bios interp gte weak prof ovl
-PS1_OBJS = $(foreach f,$(PS1_RUNTIME),$(BUILD)/ps1/$(f).o) $(BUILD)/ps1/pads.o $(BUILD)/anttools/ant_vk.o $(BUILD)/anttools/ant_vk_cache.o $(BUILD)/anttools/ant_png.o $(BUILD)/anttools/ant_path.o $(BUILD)/anttools/ant_wav.o
+PS1_OBJS = $(foreach f,$(PS1_RUNTIME),$(BUILD)/ps1/$(f).o) $(BUILD)/ps1/pads.o $(BUILD)/ps1/hang.o $(BUILD)/anttools/ant_vk.o $(BUILD)/anttools/ant_vk_cache.o $(BUILD)/anttools/ant_png.o $(BUILD)/anttools/ant_path.o $(BUILD)/anttools/ant_wav.o
 PS1_LIBS = -lpthread -lm -lvulkan -L$(SDL3)/lib -lSDL3 -Wl,-rpath,$(SDL3)/lib
 PS1_HDRS = $(wildcard $(PS1)/runtime/*.h)
 JOBS    ?= $(or $(T7_JOBS),4)
@@ -127,6 +127,9 @@ $(BUILD)/anttools/%.o: $(ANTTOOLS)/util/%.c $(ANTTOOLS)/util/ant_util.h
 	@mkdir -p $(BUILD)/anttools
 	$(CC) $(OPT) -g -Wall -I$(SDL3)/include -c -o $@ $<
 
+$(BUILD)/ps1/hang.o: $(PS1)/../runtime/hang.c $(PS1)/../runtime/hang.h
+	@mkdir -p $(BUILD)/ps1
+	$(CC) $(PS1_CFLAGS) -c -o $@ $<
 $(BUILD)/ps1/pads.o: $(PS1)/../runtime/pads.c $(PS1)/../runtime/pads.h
 	@mkdir -p $(BUILD)/ps1
 	$(CC) $(PS1_CFLAGS) -c -o $@ $<
