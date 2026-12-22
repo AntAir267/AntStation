@@ -185,21 +185,26 @@ static void ohci_write(u32 a, u32 v) {
     else ohci[reg] = v;
 }
 
-/* i.LINK with no cable: SOK follows LPSEn, resets clear at once, PHY reads answer 0 */
+/* i.LINK with no cable: SOK follows LPSEn, resets clear at once, PHY reads answer 0 and raise IRQ 24 when unmasked (intr0/1/2 at
+   +20/28/30, masks beside them); NodeID is valid (local bus) once the link is on (ps2-native-recomp 91eed64, NOTICE) */
+#define ILINK_LINE 24u
 #define ILINK 0x1F808400u
 #define ILINK_END 0x1F808600u
 static u32 ilink_read(u32 a) {
     const u32 v = reg_get(a);
+    if (a == ILINK) return (reg_get(ILINK + 0x10u) & 2u) ? ((v ? v : 0xFFC00000u) | 1u) : v;
     if (a == ILINK + 0x08u) return v & ~0x03000000u;
     if (a == ILINK + 0x10u) return (v & 2u) ? (v | 8u) : v;
     if (a == ILINK + 0x14u) return v & ~0xC0000000u;
     return v;
 }
+static void ilink_irq(void) { for (u32 r = 0x20u; r <= 0x30u; r += 8) if (reg_get(ILINK + r) & reg_get(ILINK + r + 4)) { iop_hw_raise(ILINK_LINE); return; } }
 static void ilink_write(u32 a, u32 v) {
     if (a == ILINK + 0x20u || a == ILINK + 0x28u || a == ILINK + 0x30u) { reg_set(a, reg_get(a) & ~v); return; }
-    if (a == ILINK + 0x14u && (v & 0x80000000u)) { reg_set(a, ((v >> 24) & 0xFu) << 8); reg_set(ILINK + 0x20u, reg_get(ILINK + 0x20u) | 0x40000000u); return; }
+    if (a == ILINK + 0x14u && (v & 0x80000000u)) { reg_set(a, ((v >> 24) & 0xFu) << 8); reg_set(ILINK + 0x20u, reg_get(ILINK + 0x20u) | 0x40000000u); ilink_irq(); return; }
     if (a == ILINK + 0x14u) { reg_set(a, 0); return; }
     reg_set(a, v);
+    if (a == ILINK + 0x24u || a == ILINK + 0x2Cu || a == ILINK + 0x34u) ilink_irq();
 }
 
 u32 iop_hw_read(u32 a, unsigned size) {

@@ -52,6 +52,7 @@ static u64 frame_counter;
 static const char *g_shot_path;
 static int g_upload_used;
 static int g_aniso = 1, g_aniso_ok;
+static int g_logic_ok;                  /* the device has logic operations */
 
 static u32 memtype(u32 bits, VkMemoryPropertyFlags want) {
     for (u32 i = 0; i < memprops.memoryTypeCount; i++)
@@ -344,7 +345,8 @@ static VkPipeline get_pipe(const PipeKey *k) {
     VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     VkPipelineColorBlendAttachmentState ba = {.blendEnable = k->blend, .srcColorBlendFactor = k->src, .dstColorBlendFactor = k->dst, .colorBlendOp = k->eq,
         .srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO, .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE, .alphaBlendOp = VK_BLEND_OP_ADD, .colorWriteMask = k->mask};
-    VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &ba};
+    VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &ba,
+        .logicOpEnable = k->logic && g_logic_ok, .logicOp = k->logic ? (VkLogicOp)(k->logic - 1) : VK_LOGIC_OP_COPY};
     VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,
         VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP,
         VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_BLEND_CONSTANTS};
@@ -613,10 +615,10 @@ static void pcache_open(void) {
     pcache_file = ant_vk_cache_open(dev, &props, p, vkGetDeviceProcAddr);
     pcache = ant_vk_cache_handle(pcache_file);
 }
-/* The features the GE renderer needs (ant_vk takes no device without them); anisotropic filtering is added where the device
-   has it. ant_vk asks vk_accept about each device before making it; <prefix>VK_SOFTWARE takes a CPU device only. */
+/* The features the GE renderer needs (ant_vk takes no device without them); anisotropic filtering and logic operations are added where
+   the device has them. ant_vk asks vk_accept about each device before making it; <prefix>VK_SOFTWARE takes a CPU device only. */
 static VkPhysicalDeviceVulkan13Features want13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .dynamicRendering = VK_TRUE, .synchronization2 = VK_TRUE};
-static VkPhysicalDeviceFeatures2 want = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &want13, .features = {.depthClamp = VK_TRUE}};
+static VkPhysicalDeviceFeatures2 want = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &want13, .features = {.depthClamp = VK_TRUE, .shaderClipDistance = VK_TRUE}};
 static int vk_software;
 static int vk_accept(VkPhysicalDevice p, void *ctx) {
     (void)ctx;
@@ -624,6 +626,7 @@ static int vk_accept(VkPhysicalDevice p, void *ctx) {
     if (vk_software && pp.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU) return 0;
     VkPhysicalDeviceFeatures have; vkGetPhysicalDeviceFeatures(p, &have);
     want.features.samplerAnisotropy = have.samplerAnisotropy;
+    want.features.logicOp = have.logicOp;
     return 1;
 }
 void vk_init(int headless, int scale) {
@@ -647,6 +650,7 @@ void vk_init(int headless, int scale) {
     if (!ant_vk_init(&d, &v)) { LOG("no Vulkan device"); exit(1); }
     phys = v.phys; dev = v.device; queue = v.queue; qfam = v.queue_family; memprops = v.mem;
     g_aniso_ok = want.features.samplerAnisotropy;
+    g_logic_ok = want.features.logicOp;
     ubo_align = (u32)v.props.limits.minUniformBufferOffsetAlignment;
     LOG("GPU: %s", v.props.deviceName);
     pcache_open();

@@ -81,6 +81,7 @@ static VkRect2D cur_sc;
 static u32 batch_first, batch_n;           /* vertices of the open batch (in the frame's stream) */
 static int batch_pipe = -1;
 static u64 dirty[32];                      /* 16x16 blocks drawn since the last copy to the read image: 64 x 32 */
+static int rb_fresh;                         /* the readback buffer holds VRAM as it is now */
 static u64 n_draws, n_batches, n_syncs, n_reads, n_tris, n_writes, n_frames, n_composites;
 static char cache_path[1024];
 static size_t cache_loaded;
@@ -242,6 +243,7 @@ static void bind_vram(VkImageView view) {
     V->push_ds(F->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 2, w);
 }
 static void start_pass(void) {
+    rb_fresh = 0;
     begin_frame();
     if (in_pass) return;
     layout_draw(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -769,6 +771,7 @@ void gpu_vk_copy(u32 sx, u32 sy, u32 dx, u32 dy, u32 w, u32 h) {
 /* ---------------------------------------------------------------- read back */
 /* the whole VRAM into the readback buffer at native size (a nearest blit first at scales above 1) */
 static void readback(void) {
+    if (rb_fresh) return;                                    /* nothing drawn or written since the last one */
     begin_frame();
     end_pass();
     layout_draw(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -784,6 +787,7 @@ static void readback(void) {
     VkBufferImageCopy bc = { .bufferOffset = 0, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { 1024, 512, 1 } };
     vkCmdCopyImageToBuffer(F->cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &bc);
     submit(1);
+    rb_fresh = 1;
     n_reads++;
 }
 void gpu_vk_read(u32 x, u32 y, u32 w, u32 h, u16 *out) {
@@ -904,6 +908,7 @@ void gpu_vk_field(const GpuDisplay *d, u8 *rgba, int *ow, int *oh) {
         if ((u32)(w * h * 4) <= rb_size) {
             vkCmdCopyImageToBuffer(F->cmd, img_disp, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &bc);
             submit(1);
+            rb_fresh = 0;                                    /* the buffer holds the picture now */
             memcpy(rgba, rbp, (size_t)w * (size_t)h * 4);
         } else submit(0);
     } else submit(0);

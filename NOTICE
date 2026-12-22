@@ -10,8 +10,8 @@ Not in the repository, used at build time:
 Taken from ps2-native-recomp (https://github.com/exoteric33/ps2-native-recomp, commit 9b0eef1),
 MIT licence, "Copyright (c) 2026 Samir Nuri" and "Copyright (c) 2026 exoteric33"; licence text in
 LICENSES/LICENSE.ps2-native-recomp. The project changed to GPL-3.0-or-later on 2026-12-17 (its commit 53c42680);
-everything here was taken from 9b0eef1 (2026-11-18), under the MIT terms it had then, and nothing from
-53c42680 or later is used:
+everything here was taken before that, under the MIT terms it had then, from 9b0eef1 (2026-11-18) unless
+another commit is named, and nothing from 53c42680 or later is used:
     tests/vu_vif_test.c   test cases only (micro-program instruction words, VIFcode streams and
                           expected results) from its tests/test_vu_regression.cpp and
                           tests/vif_cycle.cpp; the harness is ours. runtime/vif.c and vu1.c are
@@ -38,6 +38,26 @@ everything here was taken from 9b0eef1 (2026-11-18), under the MIT terms it had 
                           the module image layout from its tests/iop_decode.cpp and iop_thbase.cpp; its
                           checks, and tests/iop_harness.c, iop_stubs.h and iop.mk, are ours.
 
+    runtime/spu2.c        also its later fixes 886ee56 (2026-11-19: a stopped voice reads on) and b2c77cb (2026-12-16:
+                          a core's mix saturates before its master volume) (2026-12-22).
+    runtime/dmac.c, hw.c, sif.c, gs_raster.c, pads.c
+                          (2026-12-22) small fixes from its later MIT commits, rewritten in C: the chain tag into the
+                          scratchpad (04a9d02, 2026-10-29), PATH3 busy in GIF_STAT (65c95dc, 2026-12-13), timer 2 running at
+                          boot (20977e6, 2026-12-15), the boot flags down after an IOP reset (3187796, 2026-11-07), a line of
+                          no length (b043ad5, 2026-12-16), the stick's square gate (bd0efb5, 2026-11-17).
+    runtime/dmac.c, hw.c, vu_ops.h, iop.c
+                          (2026-12-22) rewritten in C from its later MIT commits: the reserved DMA mode runs as a chain
+                          and part-word stores to DMA registers (ebf1697, 2026-12-06), the MFIFO's ring and its waiting drain (4be59c6, 2026-12-07), XGKICK reads
+                          one instruction later (ae0af58, 2026-12-06), sceSifLoadElf (f829d25, 2026-11-11). runtime/vu0_macro.c
+                          is our own code.
+
+    runtime/iopcore.c, iop_kernel.c, iop_kernel_libs.c, iop_kernel_hw.c, iop.c
+                          (2026-12-22) also its later fixes: a duplicate library is refused and can be released (bf66343,
+                          2026-12-05), an IOP reset forgets modules, threads and servers (1e76b1d, 2026-12-05), start
+                          routines get 4 KB and give it back (9a9c0b5, 2026-12-06), i.LINK's IRQ 24 and NodeID (91eed64,
+                          2026-12-07), the older FILEIO open (4b8765f, 2026-11-30). sceCdDiskReady and sceCdSeek in
+                          iop_kernel_cdvd.c are written from their behaviour, no code taken.
+
 Taken from RecompOne (https://github.com/BlackLabelHQ/RecompOne, commit 1c28ad4),
 MIT licence, "Copyright (c) 2026 flaffy"; licence text in LICENSES/LICENSE.recompone:
     ps1/runtime/gte.c     the GTE's arithmetic core (commands, UNR division, saturation and flags, register
@@ -45,9 +65,17 @@ MIT licence, "Copyright (c) 2026 flaffy"; licence text in LICENSES/LICENSE.recom
                           chat, 2026-11-24); changed to match ps1-tests' console results (44-bit partial sums,
                           MVMVA's mx=3 matrix, the depth cue's first-stage flags), its float/camera/interpolation
                           side left out. The header names the source and the changes.
+    ps1/tools/psxc.py     a jr through a copy of ra is a return (idea from f4f8a79, 2026-06-07), and ps1/runtime/bios.c's threads each
+                          have a host stack of their own (idea from d81dec8, 2026-09-12); both written here (2026-12-22).
+    runtime/spu2.c        the 512 values of the sound chip's interpolation table, from
+                          RecompOne.Runtime/Hardware/Spu.cs (2026-12-22); the code that uses them is ours.
     ps1/runtime/mdec.c    the MDEC (commands, run-length decode, quantisation, IDCT, YUV->RGB, status) ported to C
                           from RecompOne.Runtime/Hardware/Mdec.cs (2026-11-24); changed: an
                           output buffer DMA1 waits on, the current-block status bits. The header names the changes.
+
+Taken from PSPRecomp-Research (https://github.com/SaintlySinnerA1/PSPRecomp-Research, commit 7992c5a, 2026-12-10), MIT licence,
+"Copyright (c) 2026 PSPRecomp contributors"; licence text in LICENSES/LICENSE.psprecomp-research:
+    psp/runtime/utility.c saved data modes 12 and 22 (save_files, save_getsize), rewritten in C from host/psp/vcs_profile.cpp.
 
 Used from ps1-tests (https://github.com/JaCzekanski/ps1-tests, commit f727802), MIT licence,
 "Copyright (c) 2020 Jakub Czekański"; licence text in LICENSES/LICENSE.ps1-tests. Not copied into the

@@ -14,6 +14,51 @@ static void wr32(u8 *p, u32 v) { memcpy(p, &v, 4); }
 
 /* ---------------------------------------------------------------------------- LOADFILE */
 static int n_modules;
+/* Request 1, sceSifLoadElf(Part): {entry, gp, path[252], section[252]} -> {entry, gp 0, -, error}: an EE program's segments ("all") or
+   one named section from the disc into EE memory. Its code still has to be translated to run. (ps2-native-recomp f829d25, NOTICE) */
+enum { KE_ILLEGAL_OBJECT = -201, KE_FILEERR = -203 };
+static int load_ee_elf(const u8 *in, u32 *entry) {
+    char path[253], sect[253];
+    memcpy(path, in + 8, 252); path[252] = 0; memcpy(sect, in + 260, 252); sect[252] = 0;
+    u32 lsn, size;
+    const char *p = strncasecmp(path, "cdrom0:", 7) ? path : path + 7;
+    if (cd_find(p, &lsn, &size) != 0 || size < 0x34 || size > RAM_SIZE) return KE_FILEERR;
+    u8 *f = malloc(((size_t)size + 2047) / 2048 * 2048);
+    if (!f) return KE_FILEERR;
+    int r = KE_ILLEGAL_OBJECT;
+    if (cd_read(lsn, (size + 2047) / 2048, f) != 0) { free(f); return KE_FILEERR; }
+#define F16(o) ((u64)(o) + 2 <= size ? (u32)(f[o] | f[(o) + 1] << 8) : 0u)
+#define F32(o) ((u64)(o) + 4 <= size ? rd32(f + (o)) : 0u)
+    if (!memcmp(f, "\177ELF", 4) && F16(0x12) == 8) {
+        const int all = !strcmp(sect, "all");
+        const u64 table = F32(all ? 0x1c : 0x20); const u32 each = F16(all ? 0x2a : 0x2e), n = F16(all ? 0x2c : 0x30);
+        const u64 names = all ? 0 : F32(table + (u64)F16(0x32) * each + 16);
+        int parts = 0, bad = 0;
+        for (int pass = 0; pass < 2 && !bad; pass++)                    /* look first, then copy: a bad file changes nothing. Memory past a
+                                                                           segment's bytes stays as it was: the program clears its own (as Play!) */
+            for (u32 i = 0; i < n && !bad; i++) {
+                const u64 h = table + (u64)i * each;
+                u32 to, from, bytes;
+                if (all) { if (F32(h) != 1) continue; from = F32(h + 4); to = F32(h + 8); bytes = F32(h + 16); }
+                else {
+                    const u64 nm = names + F32(h); const size_t len = strlen(sect);
+                    if (nm + len + 1 > size || memcmp(f + nm, sect, len + 1)) continue;
+                    if (F32(h + 4) == 8) { parts++; continue; }              /* SHT_NOBITS: nothing in the file to copy */
+                    to = F32(h + 12); from = F32(h + 16); bytes = F32(h + 20);
+                }
+                if (!bytes) continue;
+                to &= 0x1fffffffu;
+                if (to < 0x80000u || (u64)to + bytes > RAM_SIZE || (u64)from + bytes > size) { bad = 1; break; }
+                if (pass) memcpy(g_ram + to, f + from, bytes); else parts++;
+            }
+        if (!bad && parts) { *entry = F32(0x18); r = 0; }
+    }
+#undef F16
+#undef F32
+    free(f);
+    LOG("LOADFILE: EE program %s (%s): %s, entry %08x", path, sect, r ? "not loaded" : "loaded", r ? 0 : *entry);
+    return r;
+}
 void rpc_loadfile(u32 fno, const u8 *in, u32 insize, u8 *out, u32 *outsize, u32 ee_recv) {
     (void)ee_recv;
     if (fno == 0) {                    /* load module: { int arglen; int ?; char path[252]; char args[] } [verified: 0x111290] */
@@ -34,6 +79,13 @@ void rpc_loadfile(u32 fno, const u8 *in, u32 insize, u8 *out, u32 *outsize, u32 
         LOG("IOP: load module %s (as module %d)", path, id);
         wr32(out, id);
         if (g_game.module_loaded) g_game.module_loaded(path, id);
+        return;
+    }
+    if (fno == 1) {
+        u32 entry = 0;
+        const int r = insize >= 512 ? load_ee_elf(in, &entry) : KE_ILLEGAL_OBJECT;
+        wr32(out, r ? 0 : entry); wr32(out + 4, 0);
+        if (*outsize >= 16) wr32(out + 12, (u32)r);
         return;
     }
     /* version: each game checks its own ("2140" TXR0 [verified: 0x111000], "3000" F&F [verified: 0x454a78]) */
@@ -65,13 +117,21 @@ void rpc_iopheap(u32 fno, const u8 *in, u32 insize, u8 *out, u32 *outsize, u32 e
    read writes the data straight into EE memory and zeros the read_data block's two head/tail sizes, so the
    EE's completion copies nothing (the head/tail bytes exist only for DMA alignment); write reads the EE's
    bytes the same way. */
+/* a device name: two or more letters or digits, then ':' */
+static int device_name(const u8 *p) {
+    int n = 0;
+    while (n < 16 && ((p[n] >= '0' && p[n] <= '9') || (p[n] >= 'a' && p[n] <= 'z') || (p[n] >= 'A' && p[n] <= 'Z'))) n++;
+    return n >= 2 && n < 16 && p[n] == ':';
+}
 static void name_at(const u8 *in, u32 off, char out[256]) { memcpy(out, in + off, 255); out[255] = 0; }
 void rpc_fileio(u32 fno, const u8 *in, u32 insize, u8 *out, u32 *outsize, u32 ee_recv) {
     (void)outsize; (void)ee_recv;
     char path[256];
     int r;
     switch (fno) {
-    case 0: name_at(in, 4, path); r = iofs_open(path, (int)rd32(in), 0644); LOG("FILEIO open %s mode %#x -> %d", path, rd32(in), r); break;
+    case 0:
+        /* Sony's older EE library sends flags, mode, name: the name at +8 (ps2-native-recomp 4b8765f, NOTICE) */
+        name_at(in, !device_name(in + 4) && device_name(in + 8) ? 8 : 4, path); r = iofs_open(path, (int)rd32(in), 0644); LOG("FILEIO open %s mode %#x -> %d", path, rd32(in), r); break;
     case 1: r = iofs_close((int)rd32(in)); TRACE("FILEIO close %d -> %d", (int)rd32(in), r); break;
     case 2: {
         const u32 fd = rd32(in), ptr = rd32(in + 4), size = rd32(in + 8), rdata = rd32(in + 12);

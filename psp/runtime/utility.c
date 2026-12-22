@@ -3,8 +3,10 @@
 #define _GNU_SOURCE
 #include "kernel.h"
 #include "ui.h"
+#include "ant_util.h"
 #include <stdlib.h>
 #include <time.h>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
 enum { ST_NONE, ST_INIT, ST_VISIBLE, ST_QUIT, ST_FINISHED };
@@ -47,6 +49,58 @@ static void save_describe(const char *nm, char *out, size_t n) {
         snprintf(out, n, "%s  %s", t[0] ? t : nm, when);
     } else snprintf(out, n, "New save (%s)", nm);
 }
+/* Modes 12 (FILES) and 22 (GETSIZE), rewritten in C from PSPRecomp-Research's vcs_profile.cpp (7992c5a, MIT, NOTICE), layouts
+   from pspsdk. */
+static void psp_time(u32 a, time_t when) {                 /* ScePspDateTime */
+    struct tm tm; localtime_r(&when, &tm);
+    const int v[6] = {tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec};
+    for (int i = 0; i < 6; i++) WR16(a + i * 2, (u16)v[i]);
+    WR32(a + 12, 0);
+}
+static int by_name(const void *a, const void *b) { return strcmp(a, b); }
+/* The save's files in up to three lists of 80-byte entries: room for how many (secure, normal, system) at 0, found at 12, lists at 24.
+   Our saves don't keep which files are secure, so data goes to the normal list, or to the secure one when there is no other. */
+static u32 save_files(u32 info) {
+    if (!info) return 0x80110328;
+    DIR *dir = opendir(so.dir);
+    if (!dir) return 0x80110327;
+    static char names[64][16]; int n = 0;
+    for (struct dirent *e; (e = readdir(dir)) && n < 64;) {
+        const size_t len = strlen(e->d_name);
+        if (e->d_name[0] == '.' || len > 15 || !strcmp(e->d_name, "INFO.TXT")) continue;       /* INFO.TXT is ours */
+        if (strpbrk(e->d_name, "abcdefghijklmnopqrstuvwxyz")) continue;                          /* the PSP passes over these */
+        memcpy(names[n++], e->d_name, len + 1);
+    }
+    closedir(dir);
+    qsort(names, (size_t)n, sizeof names[0], by_name);
+    u32 count[3] = {0};
+    for (int i = 0; i < n; i++) {
+        static const char *const sys[] = {"ICON0.PNG", "ICON1.PMF", "PIC1.PNG", "SND0.AT3", "PARAM.SFO"};
+        char path[720]; struct stat st;
+        snprintf(path, sizeof path, "%s/%s", so.dir, names[i]);
+        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        int list = RD32(info + 28) ? 1 : 0;
+        for (int k = 0; k < 5; k++) if (!strcmp(names[i], sys[k])) list = 2;
+        const u32 at = RD32(info + 24 + (u32)list * 4);
+        if (!at || count[list] >= RD32(info + (u32)list * 4)) continue;
+        const u32 e = at + count[list]++ * 80;
+        memset(HP(e), 0, 80);
+        WR32(e, 0x21ff); WR32(e + 8, (u32)st.st_size);
+        for (u32 t = 0; t < 3; t++) psp_time(e + 16 + t * 16, st.st_mtime);
+        strcpy((char *)HP(e + 64), names[i]);
+    }
+    for (u32 i = 0; i < 3; i++) WR32(info + 12 + i * 4, count[i]);
+    return 0;
+}
+/* Would a save fit: always, on the 1 GB card mode 8 shows too */
+static u32 save_getsize(u32 info) {
+    if (!info) return 0x80110328;
+    WR32(info + 16, 0x8000); WR32(info + 20, 32768);
+    WR32(info + 24, 1024 * 1024); strcpy((char *)HP(info + 28), "1 GB");
+    WR32(info + 36, 0); WR32(info + 48, 0);
+    struct stat st;
+    return stat(so.dir, &st) == 0 ? 0 : 0x80110327;
+}
 static void save_do(u32 p) {
     u32 res = 0, mode = so.mode;
     LOG("savedata mode %u game '%s' name '%s' file '%s' size %#x/%#x", mode, so.game, so.name, so.file, so.size, so.bufsize);
@@ -62,17 +116,12 @@ static void save_do(u32 p) {
     }
     case 1: case 3: case 5: {          /* save */
         mkdir(so.dir, 0755);
-        /* write beside, then move: a crash mid-save can't lose the old one */
-        char tmp[720]; snprintf(tmp, sizeof tmp, "%s.new", so.path);
-        FILE *f = fopen(tmp, "wb");
-        if (!f) { res = 0x80110385; break; }
-        size_t w = fwrite(HP(so.buf), 1, so.size, f);
-        int bad = fclose(f) || w != so.size;
-        if (bad || rename(tmp, so.path)) { res = 0x80110385; break; }
+        /* AntTools: written beside, synced, then moved, so neither a crash nor a power cut mid-save loses the old one */
+        if (!ant_write_atomic(so.path, HP(so.buf), so.size)) { res = 0x80110385; break; }
         char i[720]; snprintf(i, sizeof i, "%s/INFO.TXT", so.dir);
         char title[129]; cpy(title, p + 256, 128);
         if (!title[0]) cpy(title, p + 128, 128);
-        f = fopen(i, "w"); if (f) { fprintf(f, "%s\n", title); fclose(f); }
+        FILE *f = fopen(i, "w"); if (f) { fprintf(f, "%s\n", title); fclose(f); }
         break;
     }
     case 8: {                          /* sizes: free space, this save's size, space needed */
@@ -93,6 +142,8 @@ static void save_do(u32 p) {
         if (!have && md) res = 0x801103c7;
         break;
     }
+    case 12: res = save_files(RD32(p + 1528)); break;
+    case 22: res = save_getsize(RD32(p + 1532)); break;
     default:
         LOG("savedata mode %u not implemented", mode);
         res = 0x80110300;

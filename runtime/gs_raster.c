@@ -528,6 +528,7 @@ static void sprite(const Setup *s, const GsVertex *v) {
 static void line(const Setup *s, const GsVertex *v) {
     double x0 = ((double)v[0].x - s->ofx) / 16.0, y0 = ((double)v[0].y - s->ofy) / 16.0;
     double x1 = ((double)v[1].x - s->ofx) / 16.0, y1 = ((double)v[1].y - s->ofy) / 16.0;
+    if (v[0].x == v[1].x && v[0].y == v[1].y) return;   /* its first pixel is its last, which is left out (ps2-native-recomp b043ad5, NOTICE) */
     Attr a, b;
     attr_of(s, &v[0], &a);
     attr_of(s, &v[1], &b);

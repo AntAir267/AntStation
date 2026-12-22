@@ -7,7 +7,7 @@ typedef struct PipeKey {
     u8 blend, eq, src, dst; /* Vulkan factors */
     u8 mask;                /* colour write bits */
     u8 kill;                /* the shader may discard (an alpha test) */
-    u8 pad;
+    u8 logic;               /* a logic operation: VkLogicOp + 1, 0 none */
 } PipeKey;
 typedef struct DrawState {
     PipeKey key;

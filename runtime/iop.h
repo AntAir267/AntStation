@@ -8,6 +8,7 @@ typedef void (*rpc_fn)(u32 fno, const u8 *in, u32 insize, u8 *out, u32 *outsize,
 
 extern u8 g_iop_ram[];
 u32 iop_alloc(u32 size);
+void iop_alloc_reset(void);               /* after an IOP reset: all of it is free again */
 void sif_ee_write(u32 ee_addr, const void *src, u32 size);
 void sif_pump(void);
 void sif_delay_reply(u64 us);     /* from an RPC server: hold this call's end packet us microseconds */

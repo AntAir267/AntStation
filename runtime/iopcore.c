@@ -237,10 +237,22 @@ static int n_guest_libs;
 static IopModule modules[64];
 static int n_modules;
 
-void iop_register_library(const char *name, u32 table) {
-    for (int i = 0; i < n_guest_libs; i++) if (!strcmp(guest_libs[i].name, name)) { guest_libs[i].table = table; return; }
-    if (n_guest_libs < 64) { snprintf(guest_libs[n_guest_libs].name, 16, "%s", name); guest_libs[n_guest_libs++].table = table; }
+/* A second library of the same name takes over only when it is newer (u16 version at table + 8); else it is refused, so a second LIBSD
+   can't take the first one's DMA handlers (ps2-native-recomp bf66343, NOTICE) */
+int iop_register_library(const char *name, u32 table) {
+    for (int i = 0; i < n_guest_libs; i++) if (!strcmp(guest_libs[i].name, name)) {
+        const u32 have = iop_read16(guest_libs[i].table + 8), got = iop_read16(table + 8);
+        if (have >= got) { LOG("[iop] library %s %04x refused: %04x is registered", name, got, have); return 0; }
+        guest_libs[i].table = table;
+        return 1;
+    }
+    if (n_guest_libs >= 64) { LOG("[iop] library %s refused: 64 are registered", name); return 0; }
+    snprintf(guest_libs[n_guest_libs].name, 16, "%s", name); guest_libs[n_guest_libs++].table = table;
     if (g_iop_trace) LOG("[iop] library %s at %08x", name, table);
+    return 1;
+}
+void iop_release_library(const char *name, u32 table) {
+    for (int i = 0; i < n_guest_libs; i++) if (!strcmp(guest_libs[i].name, name) && guest_libs[i].table == table) { guest_libs[i] = guest_libs[--n_guest_libs]; return; }
 }
 int iop_module_count(void) { return n_modules; }
 const IopModule *iop_module_at(int i) { return &modules[i]; }
@@ -427,7 +439,8 @@ static int start_module(int idx, const char *path, const char *args, u32 argsize
         text += lens[i] + 1;
     }
     iop_set_ram32(argv_at + 4u * (u32)argc, 0);
-    const int tid = iop_create_thread(m->entry, 0x4000u, 8, m->gp, 0x02000000u, 0);
+    /* 4 KB, as LOADCORE gives a start routine; thread and stack go when it returns (iop_thread_exit; ps2-native-recomp 9a9c0b5, NOTICE) */
+    const int tid = iop_create_thread(m->entry, 0x1000u, 8, m->gp, 0x02000000u, 0);
     IopThread *t = iop_thread(tid);
     t->start_module = m->id;
     t->start_argv = argv_at;
@@ -462,6 +475,19 @@ static void core_boot(void) {
     g_target = 0;
 }
 
+static int have_offset;                      /* iop_core_run's clock offset is set */
+/* The game reset the IOP (SIF command 0x80000003, with or without an image): a console forgets every module, thread, RPC server and
+   block (ps2-native-recomp 1e76b1d, NOTICE). Nothing to do while no module has run here. */
+void iop_core_reboot(void) {
+    if (!g_core_on) return;
+    LOG("[iop] reset: %d modules gone", n_modules);
+    n_modules = 0; n_guest_libs = 0;
+    iop_mem_reset();
+    iop_alloc_reset();
+    iop_core_reset();
+    g_target = 0; have_offset = 0;
+}
+
 /* ------------------------------------------------------------------- toolkit interface (game.h) */
 int iop_core_load(const char *path, const u8 *irx, u32 size, const char *args, u32 argsize) {
     core_boot();
@@ -492,8 +518,8 @@ void iop_core_run(void) {
     if (!g_core_on) return;
     u64 want = ee_clock_cycles();
     static u64 offset;                       /* EE clock - IOP clock at the core's start, and after skips */
-    static int have_offset;
-    if (!have_offset) { offset = want - iop_now(); have_offset = 1; atexit(report_skipped); }
+    static int told_exit;
+    if (!have_offset) { offset = want - iop_now(); have_offset = 1; if (!told_exit++) atexit(report_skipped); }
     u64 t = want - offset;
     if (!g_vclock && t > iop_now() + MAX_CATCH_UP) {
         u64 skip = t - (iop_now() + MAX_CATCH_UP);

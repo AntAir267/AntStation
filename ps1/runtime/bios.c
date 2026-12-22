@@ -17,6 +17,8 @@
    its saved registers; or the default: return from the exception). ReturnFromException, from wherever the game
    calls it, unwinds to the end of bios_take_irq with a host longjmp; the registers come back from the TCB (so a
    game that edits the saved registers is obeyed) and SR is popped. */
+#include <sys/mman.h>
+#include <ucontext.h>
 #include <ctype.h>
 #include <stdarg.h>
 #include "ps1.h"
@@ -29,7 +31,8 @@
 #define K_B0TAB    0x874u
 #define K_EXCB     0xa000u      /* 4 chains x 8 bytes */
 #define K_PCB      0xa020u
-#define K_TCB      0xa100u      /* one thread: 0xc0 bytes */
+#define K_TCB      0xb000u      /* TCB_N threads of 0xc0 bytes */
+#define TCB_N      4
 #define K_EVCB     0xa200u      /* EVCB_N x 0x1c */
 #define EVCB_N     64
 #define K_STUBS    0xc000u      /* A0 0x000-0x3ff, B0 0x400-0x7ff, C0 0x800-0xbff, handlers 0xc00- */
@@ -96,8 +99,11 @@ static void deliver_event(CPU *c, u32 cls, u32 spec) {
 static jmp_buf rfe_jmp[RFE_MAX];
 static int rfe_depth;
 
+/* the running thread's TCB: the first word of the process block. (Until 2026-12-22 its status word was taken for the address, and the
+   registers went to 4008h.) */
+static u32 cur_tcb(void) { return rd32(K_PCB); }
 static void tcb_save(CPU *c, u32 sr, u32 cause) {
-    const u32 t = rd32(rd32(K_PCB)) + 8;
+    const u32 t = cur_tcb() + 8;
     for (int i = 0; i < 32; i++) wr32(t + 4u * (u32)i, c->r[i]);
     wr32(t + 0x80, c->pc);
     wr32(t + 0x84, c->hi);
@@ -106,17 +112,23 @@ static void tcb_save(CPU *c, u32 sr, u32 cause) {
     wr32(t + 0x90, cause);
 }
 static void tcb_restore(CPU *c) {
-    const u32 t = rd32(rd32(K_PCB)) + 8;
+    const u32 t = cur_tcb() + 8;
     for (int i = 1; i < 32; i++) c->r[i] = rd32(t + 4u * (u32)i);
     c->hi = rd32(t + 0x84);
     c->lo = rd32(t + 0x88);
     c->cop0[12] = rd32(t + 0x8c);
+    c->pc = rd32(t + 0x80);
     cop0_rfe(c);
 }
 
 void bios_take_irq(CPU *c) {
     n_irqs++;
-    bios_in_exception++;
+    /* a nested one: the thread's saved registers are the outer exception's and are kept here (the BIOS loses them) */
+    u8 outer[0xc0];
+    const int nested = bios_in_exception++;
+    u32 tcb = cur_tcb() & (PS1_RAM_SIZE - 1);
+    if (tcb > PS1_RAM_SIZE - sizeof outer) tcb = PS1_RAM_SIZE - sizeof outer;      /* a game wrote a bad address there */
+    if (nested) memcpy(outer, ps1_ram + tcb, sizeof outer);
     const u32 sr = c->cop0[12];
     c->cop0[12] = (sr & ~0x3fu) | ((sr & 0xfu) << 2);       /* the CPU's push: interrupts off, kernel mode */
     c->cop0[13] = (c->cop0[13] & ~0x7cu) | 0x400u;          /* excode 0 (interrupt), IP2 */
@@ -125,8 +137,7 @@ void bios_take_irq(CPU *c) {
     const s64 cyc = c->cycles;
     if (rfe_depth >= RFE_MAX) { ps1_logf("bios: exceptions nested too deep\n"); longjmp(ps1_exit_jmp, 3); }
     if (!setjmp(rfe_jmp[rfe_depth++])) {
-        c->r[29] = K_EXC_SP;
-        c->r[30] = K_EXC_SP;
+        c->r[29] = c->r[30] = K_EXC_SP - 0x600u * (u32)nested;
         for (int p = 0; p < 4; p++) {
             u32 node = rd32(K_EXCB + 8u * (u32)p);
             for (int guard = 0; node && guard < 64; guard++) {
@@ -156,7 +167,78 @@ void bios_take_irq(CPU *c) {
     rfe_depth--;
     tcb_restore(c);
     (void)cyc;
+    if (nested) memcpy(ps1_ram + tcb, outer, sizeof outer);
     bios_in_exception--;
+}
+
+/* ---------------------------------------------------------------- threads (B0:0E OpenTh, 0F CloseTh, 10 ChangeTh) */
+/* The registers live in the TCBs as on the console (games set a new thread's SR there); a thread's C call stack is a host context
+   of its own, since translated code keeps its calls on the host's. The idea of a host stack per thread is RecompOne's (d81dec8,
+   NOTICE); the code is ours. A switch inside an exception isn't done (the handler's own C stack is in the way). */
+static struct { ucontext_t ctx; void *stack; int live; } th[TCB_N];
+static u32 tcb_of(int i) { return K_TCB + 0xc0u * (u32)i; }
+static int th_cur(void) { return (int)((rd32(K_PCB) - K_TCB) / 0xc0u) % TCB_N; }
+#define TH_STACK (1u << 20)
+
+static void th_main(void) {
+    CPU *c = &ps1_cpu;
+    tcb_restore(c);
+    const u32 pc = c->pc;
+    c->r[31] = 0xfffffffcu;
+    guest_fn_t f = ps1_native(pc);
+    if (f) f(c);
+    else interp_run(c, pc, 0xfffffffcu, 0);
+    /* it returned, which nothing on the console catches: thread 0 goes on */
+    const int i = th_cur();
+    ps1_logf("bios: thread %d returned from its entry %08x\n", i, pc);
+    wr32(tcb_of(i), 0x1000);
+    th[i].live = 0;
+    wr32(K_PCB, tcb_of(0));
+    setcontext(&th[0].ctx);
+}
+static u32 open_th(CPU *c, u32 pc, u32 sp, u32 gp) {
+    for (int i = 1; i < TCB_N; i++) {
+        const u32 t = tcb_of(i);
+        if (rd32(t) == 0x4000 || i == th_cur()) continue;
+        for (u32 k = 0; k < 0xc0; k += 4) wr32(t + k, 0);
+        wr32(t, 0x4000);
+        wr32(t + 8 + 4 * 28, gp); wr32(t + 8 + 4 * 29, sp); wr32(t + 8 + 4 * 30, sp);
+        wr32(t + 8 + 0x80, pc);
+        wr32(t + 8 + 0x8c, (c->cop0[12] & ~0x3fu) | (c->cop0[12] & 0xf) << 2);      /* interrupts as now, in the pushed form */
+        th[i].live = 0;
+        return 0xff000000u | (u32)i;
+    }
+    return 0xffffffffu;
+}
+static u32 close_th(u32 h) {
+    const u32 i = h & 0xff;
+    if (i >= TCB_N || rd32(tcb_of((int)i)) != 0x4000) return 0;
+    wr32(tcb_of((int)i), 0x1000);              /* its context goes when the slot is used again; the running thread runs on until it changes */
+    return 1;
+}
+static void change_th(CPU *c, u32 h) {
+    const int to = (int)(h & 0xff), from = th_cur();
+    if (to >= TCB_N || rd32(tcb_of(to)) != 0x4000) { c->V0 = 0; return; }
+    c->V0 = 1;
+    if (to == from) return;
+    if (bios_in_exception) { static int said; if (!said++) ps1_logf("bios: ChangeTh(%d) inside an exception: not done\n", to); c->V0 = 0; return; }
+    if (!th[to].live && to) {
+        if (!th[to].stack) {
+            th[to].stack = mmap(NULL, TH_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (th[to].stack == MAP_FAILED) { th[to].stack = NULL; c->V0 = 0; return; }
+        }
+        getcontext(&th[to].ctx);
+        th[to].ctx.uc_stack.ss_sp = th[to].stack; th[to].ctx.uc_stack.ss_size = TH_STACK; th[to].ctx.uc_link = NULL;
+        makecontext(&th[to].ctx, th_main, 0);
+        th[to].live = 1;
+    }
+    const u32 pc = c->pc;
+    c->pc = c->r[31];
+    tcb_save(c, (c->cop0[12] & ~0x3fu) | (c->cop0[12] & 0xf) << 2, 0);
+    c->pc = pc;
+    wr32(K_PCB, tcb_of(to));
+    swapcontext(&th[from].ctx, &th[to].ctx);
+    tcb_restore(c);                                 /* another thread changed back to this one */
 }
 
 static void return_from_exception(CPU *c) {
@@ -413,6 +495,7 @@ static void first_file(CPU *c) {
     c->V0 = 0;
     if (ff_port < 0) { ps1_logf("bios: firstfile %s: only bu00:/bu10: are listed\n", path); return; }
     snprintf(ff_pat, sizeof ff_pat, "%s", *name ? name : "*");
+    card_events(c, card_present(ff_port));                     /* the BIOS reads the card's first sector here, found or not */
     dir_next(c, c->A1);
     ps1_logf("bios: firstfile %s -> %s\n", path, c->V0 ? "found" : "none");
 }
@@ -626,6 +709,9 @@ static void b0(CPU *c, u32 n) {
     case 0x0b: { const u32 e = ev_addr(a0); c->V0 = 0; if (rd32(e + 4) == EV_READY) { wr32(e + 4, EV_ENABLED); c->V0 = 1; } c->cycles += 20; PROF_ADD(ps1_prof_bios_cyc, 20); break; }
     case 0x0c: { const u32 e = ev_addr(a0); if (rd32(e + 4) != EV_FREE) wr32(e + 4, EV_ENABLED); c->V0 = 1; break; }
     case 0x0d: { const u32 e = ev_addr(a0); if (rd32(e + 4) != EV_FREE) wr32(e + 4, EV_DISABLED); c->V0 = 1; break; }
+    case 0x0e: c->V0 = open_th(c, a0, a1, a2); break;
+    case 0x0f: c->V0 = close_th(a0); break;
+    case 0x10: change_th(c, a0); break;
     case 0x12: case 0x13: case 0x14: {                         /* InitPad, StartPad, StopPad: no pads (Stage 3) */
         static u32 b1, n1, b2, n2;
         if (n == 0x12) { b1 = a0; n1 = a1; b2 = a2; n2 = a3; }
@@ -770,10 +856,11 @@ void bios_init(void) {
     for (u32 v = 0xa0; v <= 0xc0; v += 0x10) { wr32(v, 0x240a0000u | v); wr32(v + 4, 0x01400008u); wr32(v + 8, 0); wr32(v + 12, 0); }
     wr32(K_SYSTAB + 0x00, K_EXCB);  wr32(K_SYSTAB + 0x04, 0x20);
     wr32(K_SYSTAB + 0x08, K_PCB);   wr32(K_SYSTAB + 0x0c, 4);
-    wr32(K_SYSTAB + 0x10, K_TCB);   wr32(K_SYSTAB + 0x14, 0xc0);
+    wr32(K_SYSTAB + 0x10, K_TCB);   wr32(K_SYSTAB + 0x14, TCB_N * 0xc0);
     wr32(K_SYSTAB + 0x20, K_EVCB);  wr32(K_SYSTAB + 0x24, EVCB_N * 0x1c);
     wr32(K_PCB, K_TCB);
     wr32(K_TCB, 0x4000);                                       /* thread 0 in use */
+    for (int i = 1; i < TCB_N; i++) wr32(tcb_of(i), 0x1000);   /* the others free */
     h_init(K_KHEAP, K_KHEAP_N);
     /* what the BIOS has installed when it starts a game: the root counter handlers (priority 1) and the IRQ
        verifier delivering the hardware events (priority 0 in OpenBIOS's boot order: [guess] on the retail one) */

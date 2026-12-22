@@ -832,6 +832,8 @@ class Trans:
         if base == 'cfc2': return self.set32(rt, 'CFC2(c, %d)' % rd)
         if base == 'ctc2': return 'CTC2(c, %d, %s);' % (rd, G32(rt))
         if base in ('vnop', 'vwaitq'): return ''
+        if base in VU0_MACRO:      # integer ops, VU0 memory, the random register, micro calls: runtime/vu0_macro.c decodes the word
+            return 'VU0_MACRO(c, 0x%08xu);' % w
         if base in ('vdiv', 'vsqrt', 'vrsqrt'):
             fsf, ftf = (w >> 21) & 3, (w >> 23) & 3
             return 'VU_%s(c, %d, %d, %d, %d);' % (base.upper(), fs, fsf, ft, ftf)
@@ -868,6 +870,10 @@ class Trans:
 
 
 # -------------------------------------------------------------------------------- output
+
+VU0_MACRO = {'viadd', 'visub', 'viaddi', 'viand', 'vior', 'vlqi', 'vsqi', 'vlqd', 'vsqd', 'vmtir', 'vmfir', 'vilwr', 'viswr',
+             'vrnext', 'vrget', 'vrinit', 'vrxor', 'vcallms', 'vcallmsr'}
+
 
 class changed_only:
     """Open for writing, but keep the old file (and its date) when nothing changed."""

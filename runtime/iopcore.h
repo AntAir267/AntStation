@@ -79,7 +79,7 @@ typedef struct IopThread {
 } IopThread;
 
 enum { IOP_JOB_NONE, IOP_JOB_HARD_TIMER, IOP_JOB_ALARM, IOP_JOB_DELETE_THREAD, IOP_JOB_DELAY_WAKE, IOP_JOB_SPU_TICK,
-       IOP_JOB_DMA_DONE, IOP_JOB_SIF_DMA_CALLBACK, IOP_JOB_SIF_REPLY, IOP_JOB_VBLANK, IOP_JOB_CD_READ, IOP_JOB_USB, IOP_JOB_COUNT };
+       IOP_JOB_DMA_DONE, IOP_JOB_SIF_DMA_CALLBACK, IOP_JOB_SIF_REPLY, IOP_JOB_VBLANK, IOP_JOB_CD_READ, IOP_JOB_USB, IOP_JOB_CD_SEEK, IOP_JOB_COUNT };
 typedef struct IopJob { u32 kind, a, b, c, d; } IopJob;
 typedef void (*IopJobFn)(const IopJob *j);
 void iop_register_job(u32 kind, IopJobFn fn);
@@ -111,7 +111,8 @@ void iop_mem_free(u32 address);
 u32 iop_mem_free_total(void);
 u32 iop_kernel_alloc(u32 size);
 
-void iop_register_library(const char *name, u32 table);
+int iop_register_library(const char *name, u32 table);     /* 0: one of the same or a newer version is there already */
+void iop_release_library(const char *name, u32 table);
 void iop_register_interrupt(unsigned line, u32 handler, u32 arg, u32 mode);
 void iop_release_interrupt(unsigned line);
 void iop_interrupt_state(int suspended);
@@ -153,6 +154,7 @@ u32 iop_rpc_server_sid(int i);
 /* run the core: until the IOP clock reaches `target` IOP cycles */
 void iop_core_run_until(u64 target);
 void iop_core_reset(void);
+void iop_mem_reset(void);
 int iop_core_idle(void);
 void iop_core_dump_threads(void);
 

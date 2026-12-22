@@ -163,6 +163,102 @@ static void gpu_checks(void) {
     CHECK(gpu_read(0x1f801810) == 2, "GP1(10h) version query");
 }
 
+/* a polyline's end mark counts only as a vertex's first word, from the third vertex on */
+static void polyline_checks(void) {
+    gpu_gp0(0xe6000000u);
+    /* shaded: the second colour and a vertex that look like the mark */
+    gpu_gp0(0x58ffffffu); gpu_gp0(0); gpu_gp0(0x50005000u); gpu_gp0(0x50005000u); gpu_gp0(0x00ffffffu); gpu_gp0(0x50005000u);
+    gpu_gp0(0xe6000001u);                                               /* still inside the line: a colour */
+    CHECK(!(gpu_read(0x1f801814) & 0x800), "shaded polyline: its data doesn't end it");
+    gpu_gp0(0); gpu_gp0(0x55555555u);
+    gpu_gp0(0xe6000001u);
+    CHECK(gpu_read(0x1f801814) & 0x800, "shaded polyline: the mark where a colour goes ends it");
+    gpu_gp0(0xe6000000u);
+    gpu_gp0(0x48ffffffu); gpu_gp0(0x50005000u); gpu_gp0(0x50005000u); gpu_gp0(0x55555555u); gpu_gp0(0xe6000001u);
+    CHECK(gpu_read(0x1f801814) & 0x800, "flat polyline: two vertices, then the mark");
+    gpu_gp0(0xe6000000u);
+}
+
+/* PAL (GP1(08h) bit 3): 314 lines of 2168.24 cycles a field, NTSC again after */
+static void pal_checks(void) {
+    gpu_gp1(0x08000008u);
+    int f = ps1_frames;
+    while (ps1_frames == f) adv(64);                                    /* the field under way still has its old length */
+    f = ps1_frames;
+    const s64 t0 = ps1_cpu.cycles;
+    while (ps1_frames < f + 10) adv(64);
+    const double pal = (double)(ps1_cpu.cycles - t0) / 10;
+    CHECK(fabs(pal - 314 * 2168.24) < 20, "a PAL field: %.0f cycles", pal);
+    gpu_gp1(0x08000000u);
+    f = ps1_frames;
+    while (ps1_frames == f) adv(64);
+    const s64 t1 = ps1_cpu.cycles;
+    f = ps1_frames;
+    while (ps1_frames < f + 10) adv(64);
+    CHECK(fabs((double)(ps1_cpu.cycles - t1) / 10 - PS1_LINES * PS1_LINE_CYCLES) < 20, "an NTSC field again");
+}
+
+/* ---------------------------------------------------------------- the BIOS: threads, nested interrupts */
+static u32 b0(u32 n, u32 a0, u32 a1, u32 a2) {
+    CPU *c = &ps1_cpu;
+    c->r[4] = a0; c->r[5] = a1; c->r[6] = a2; c->r[9] = n; c->r[31] = 0xbfc00000u;
+    guest_fn(0xb0)(c);
+    return c->r[2];
+}
+static void put(u32 at, const u32 *w, int n) { for (int i = 0; i < n; i++) WR32(at + 4 * (u32)i, w[i]); }
+#define LI(r, v) (0x24000000u | (r) << 16 | ((v) & 0xffff))
+#define LUI(r, v) (0x3c000000u | (r) << 16 | (v))
+#define SW(r, o, b) (0xac000000u | (b) << 21 | (r) << 16 | (o))
+#define CHANGE_TH0 LUI(4, 0xff00), LI(9, 0x10), LI(10, 0xb0), 0x0140f809u, 0
+static void thread_checks(void) {
+    CPU *c = &ps1_cpu;
+    const u32 at = 0x80110000u, out = 0x80111000u;
+    bios_init();
+    /* stores a mark, changes to thread 0, goes on where it was, stores its sp and its s0, changes back again */
+    const u32 code[] = { LUI(16, 0x8011), LI(8, 0x55), SW(8, 0x1000, 16), CHANGE_TH0, SW(29, 0x1004, 16), SW(28, 0x1008, 16), CHANGE_TH0 };
+    put(at, code, sizeof code / 4);
+    WR32(out, 0); WR32(out + 4, 0);
+    const u32 h = b0(0x0e, at, 0x80120000u, 0x80130000u);
+    CHECK(h == 0xff000001u, "OpenTh: %08x", h);
+    c->r[16] = 0x1234; c->r[29] = 0x801f0000u;
+    const u32 r1 = b0(0x10, h, 0, 0);
+    CHECK(r1 == 1 && RD32(out) == 0x55 && !RD32(out + 4), "ChangeTh runs the thread up to its own ChangeTh: %u, %x", r1, RD32(out));
+    CHECK(c->r[16] == 0x1234 && c->r[29] == 0x801f0000u, "thread 0's registers are back: s0 %x sp %x", c->r[16], c->r[29]);
+    b0(0x10, h, 0, 0);
+    CHECK(RD32(out + 4) == 0x80120000u && RD32(out + 8) == 0x80130000u, "the thread goes on with its own sp and gp: %x %x", RD32(out + 4), RD32(out + 8));
+    CHECK(b0(0x0f, h, 0, 0) == 1 && b0(0x10, h, 0, 0) == 0, "a closed thread can't be changed to");
+    CHECK(b0(0x0e, at, 0, 0) == h && b0(0x0e, at, 0, 0) == 0xff000002u && b0(0x0e, at, 0, 0) == 0xff000003u && b0(0x0e, at, 0, 0) == 0xffffffffu,
+          "four threads and no more");
+}
+/* a VBLANK event's callback turns interrupts on and waits for the next VBLANK, whose own callback run only counts */
+static void nested_irq_checks(void) {
+    CPU *c = &ps1_cpu;
+    const u32 at = 0x80110000u, out = 0x80111000u;
+    bios_init();
+    const u32 code[] = {
+        LUI(8, 0x8011), 0x8d090000u | 0x1000, 0, 0x25290001u, SW(9, 0x1000, 8),      /* count++ */
+        LI(10, 2), 0x112a000cu, 0,                                                   /* beq count, 2: done */
+        LUI(11, 0x1f80), LI(12, (u32)-2), SW(12, 0x1070, 11),                         /* acknowledge this VBLANK */
+        LI(4, 2), 0x0000000cu, 0,                                                    /* ExitCriticalSection */
+        0x8d090000u | 0x1000, 0, 0x112a0002u, 0, 0x1000fffbu,                          /* wait until count is 2 */
+        0, 0x03e00008u, 0 };
+    put(at, code, sizeof code / 4);
+    WR32(out, 0);
+    irq_stat = 0; irq_mask = 1;
+    c->r[7] = at;                                                                     /* the callback is the 4th argument */
+    const u32 e = b0(0x08, 0xf0000001u, 0x1000, 0x1000);
+    CHECK(e != 0xffffffffu, "OpenEvent");
+    b0(0x0c, e, 0, 0);
+    c->r[16] = 0xabcd; c->r[29] = 0x801f0000u;
+    const int f = ps1_frames;
+    c->cop0[12] = 0x401;
+    adv((s64)(PS1_LINE_CYCLES * PS1_LINES) + 100);
+    c->cop0[12] = 0;
+    CHECK(RD32(out) == 2 && ps1_frames >= f + 2, "a VBLANK inside the VBLANK handler: %u, %d fields", RD32(out), ps1_frames - f);
+    CHECK(c->r[16] == 0xabcd && c->r[29] == 0x801f0000u && !bios_in_exception, "the interrupted registers are back: %x %x", c->r[16], c->r[29]);
+    irq_mask = 0; irq_stat = 0;
+}
+
 /* ---------------------------------------------------------------- Stage 3: drawing, by psx-spx's rules */
 #define VR(x, y) gpu_vram[(y) * 1024 + (x)]
 static void g0(u32 w) { gpu_gp0(w); }
@@ -410,6 +506,7 @@ static int cd_answer(u8 cmd, const u8 *par, int np, u8 *out, int want_irq) {    
 }
 /* GetlocP: the six answers a console gave in ps1-tests' cdrom/getloc (MIT, Copyright (c) 2020 Jakub Czekanski; its psx.log), on a
    disc whose lead-out starts where its lines put it (74:00:03 is 03:34:62 into it: 70:25:16), and the edges of the two rules */
+int cd_sectors(int n);
 static void cd_checks(const char *dir) {
     static const struct { u8 at[3], want[5]; } c[] = {
         {{0x00, 0x01, 0x68}, {0x01, 0x00, 0x00, 0x00, 0x06}}, {{0x00, 0x02, 0x11}, {0x01, 0x01, 0x00, 0x00, 0x11}},
@@ -436,7 +533,44 @@ static void cd_checks(const char *dir) {
               "GetlocP at %02x:%02x:%02x: %d bytes, track %02x index %02x %02x:%02x:%02x on the disc %02x:%02x:%02x, want %02x %02x %02x:%02x:%02x",
               a[0], a[1], a[2], n, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], w[0], w[1], w[2], w[3], w[4]);
     }
+    /* Setloc with digits that aren't BCD: an error, the target stays */
+    { u8 r[16] = { 0 }; const u8 good[3] = { 0, 2, 0x20 }, bad[3] = { 0, 0x02, 0x7a };
+      cd_answer(0x02, good, 3, r, 3);
+      CHECK(cd_answer(0x02, bad, 3, r, 5) == 2 && r[1] == 0x10, "Setloc 7ah: an error %02x %02x", r[0], r[1]);
+      cd_answer(0x15, NULL, 0, r, 2); cd_answer(0x11, NULL, 0, r, 3);
+      CHECK(r[7] == 0x20, "the target before it stays: %02x", r[7]);
+      /* a read: Seek until its first sector, then Read; asking again while it streams keeps the stream; GetlocL waits for a sector */
+      CHECK(cd_answer(0x06, NULL, 0, r, 3) == 1 && (r[0] & 0xe0) == 0x40, "ReadN answers Seek: %02x", r[0]);
+      CHECK(cd_answer(0x10, NULL, 0, r, 5) == 2 && r[1] == 0x80, "GetlocL while seeking: %02x", r[1]);
+      CHECK(cd_answer(0x01, NULL, 0, r, 1) == 1 && (r[0] & 0xe0) == 0x20, "the first sector: Read: %02x", r[0]);
+      const u32 at = cd_lba();
+      cd_answer(0x06, NULL, 0, r, 1);
+      CHECK(cd_lba() > at && cd_lba() < at + 4, "ReadN again goes on: sector %u after %u", cd_lba(), at);
+      cd_answer(0x09, NULL, 0, r, 2);
+      CHECK(cd_answer(0x1a, NULL, 0, r, 2) == 8 && r[7] == 'I', "GetID on a disc without a boot name: %c", r[7]); }
     if (fd >= 0) remove(path);
+    /* a raw image with bytes over at its end is still raw; its boot program names the region */
+    char raw[1024];
+    snprintf(raw, sizeof raw, "%s/hw_test_raw_XXXXXX.bin", dir);
+    const int rfd = mkstemps(raw, 4);
+    FILE *rf = rfd >= 0 ? fdopen(rfd, "wb") : NULL;
+    CHECK(rf != NULL, "the raw test disc");
+    if (!rf) return;
+    static u8 img[24 * 2352 + 100];
+    for (int s = 0; s < 24; s++) { u8 *q = img + s * 2352; memset(q + 1, 0xff, 10); q[15] = 2; }
+#define DATA(s) (img + (s) * 2352 + 24)
+    u8 *pvd = DATA(16), *dirs = DATA(18);
+    pvd[0] = 1; memcpy(pvd + 1, "CD001", 5); pvd[156 + 2] = 18; pvd[156 + 10 + 1] = 8;
+    dirs[0] = 46; dirs[2] = 20; dirs[10] = 40 /* sizeof cnf */; dirs[32] = 12; memcpy(dirs + 33, "SYSTEM.CNF;1", 12);
+    static const char cnf[] = "BOOT = cdrom:\\SLES_123.45;1\r\nTCB = 4\r\n";
+    memcpy(DATA(20), cnf, sizeof cnf);
+    fwrite(img, 1, sizeof img, rf); fclose(rf);
+    CHECK(cd_open(1, raw) && cd_sectors(1) == 24, "a raw image with a tail: %d sectors", cd_sectors(1));
+    cd_select(1);
+    u8 r[16] = { 0 };
+    CHECK(cd_answer(0x1a, NULL, 0, r, 2) == 8 && r[7] == 'E', "GetID on a European disc: %c", r[7]);
+    cd_select(0);
+    remove(raw);
 }
 
 int main(int argc, char **argv) {
@@ -449,6 +583,10 @@ int main(int argc, char **argv) {
     timer_checks();
     irq_checks();
     gpu_checks();
+    polyline_checks();
+    pal_checks();
+    thread_checks();
+    nested_irq_checks();
     draw_checks();
     sio_checks();
     gte_hook_checks();

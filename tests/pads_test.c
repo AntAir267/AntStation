@@ -12,7 +12,23 @@ static uint64_t vb;
 static void step(void) { pads_tick(vb++); }
 static uint16_t rd(int port, uint8_t st[4], uint8_t pr[12], int *conn) { uint16_t b; *conn = pads_read(port, &b, st, pr); return b; }
 
+/* round gate to square: {x, y} -> {x, y}, worked out by hand (the longer axis takes the push's length) */
+static void square_checks(void) {
+    static const int c[][4] = {
+        { 32767, 0, 32767, 0 }, { 0, -32768, 0, -32768 }, { 12000, 0, 12000, 0 },          /* one axis: unchanged */
+        { 23170, 23170, 32767, 32767 }, { -23170, 23170, -32767, 32767 },                  /* a full diagonal: the corner */
+        { 32767, 32767, 32767, 32767 }, { -32768, -32768, -32768, -32768 },                /* already there: stays */
+        { 12000, 16000, 15000, 20000 }, { 0, 0, 0, 0 },                                    /* 3:4:5, half a push */
+    };
+    for (unsigned i = 0; i < sizeof c / sizeof c[0]; i++) {
+        int x = c[i][0], y = c[i][1];
+        pads_square(&x, &y);
+        CHECK(abs(x - c[i][2]) <= 1 && abs(y - c[i][3]) <= 1, "square gate %d,%d: %d,%d, want %d,%d", c[i][0], c[i][1], x, y, c[i][2], c[i][3]);
+    }
+}
+
 int main(void) {
+    square_checks();
     /* the script: silent pad 2 and a resting-stick pad 3 from the start; pad 0 presses cross; pad 1 plugged in
        late presses start; pad 0 unplugged then back; triggers; split screen with slots by identity */
     setenv("PS2_VPADS",

@@ -11,9 +11,11 @@
 #define PS1_CPU_HZ 33868800.0
 #define PS1_LINE_CYCLES 2152.86      /* 3413 video cycles at 53.693175 MHz, in CPU cycles */
 #define PS1_LINES 263                /* NTSC lines per field */
+#define PS1_PAL_LINE_CYCLES 2168.24  /* PAL: 3406 video cycles at 53.203425 MHz, 314 lines: 49.75 fields a second */
+#define PS1_PAL_LINES 314
 
 extern CPU ps1_cpu;
-extern u8 ps1_scratch[1024];
+extern u8 ps1_scratch[1024 + 4];
 
 /* ---------------------------------------------------------------- the event scheduler (cycles are CPU.cycles) */
 s64 sched_when(int ev);
@@ -41,6 +43,7 @@ void gpu_gp1(u32 w);
 u32 gpu_dma_read(void);
 void gpu_vblank(void);
 double gpu_cycles_per_dot(void);         /* timer 0's dot clock source */
+int gpu_pal(void);                       /* GP1(08h) bit 3: the field clock runs at PAL's rate */
 u64 gpu_progress(void);
 void gpu_stats(FILE *f);
 extern u16 gpu_vram[1024 * 512];

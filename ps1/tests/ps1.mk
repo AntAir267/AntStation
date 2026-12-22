@@ -52,6 +52,7 @@ $(OUT)/syn/insn_check: $(CORE_OBJS)
 
 check: $(OUT)/syn/insn_check
 	$(OUT)/syn/insn_check
+	$(PY) -I ps1/tests/psxc_test.py $(OUT)/psxc
 
 # AC3: the program comes out of the disc image inside the job (never copied elsewhere)
 $(OUT)/ac3/ACE3.BIN: ps1/tools/psxdisc.py

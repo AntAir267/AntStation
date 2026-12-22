@@ -118,7 +118,7 @@ void spu_event(void) {
     run_noise(k, noise);
     for (int i = 0; i < 24; ++i) {
         Voice *v = &k->voices[i];
-        if (!v->key_on && v->phase == P_OFF) continue;
+        if (!v->key_on && v->phase == P_OFF && !v->pitch) continue;
         render_voice(v, (unsigned)i, &rt, dry, wet, i == 1 ? raw1 : i == 3 ? raw3 : NULL, (non >> i) & 1u ? noise : NULL);
     }
     const s16 cdvl = (s16)p1_regs[0x1b0 / 2], cdvr = (s16)p1_regs[0x1b2 / 2];
@@ -264,6 +264,7 @@ void spu_dma_write(uint32_t w) {
     stats.upload_bytes += 4;
 }
 uint32_t spu_dma_read(void) {
+    check_irq(p1_xfer, 2);                       /* a read hits the IRQ address as a write does */
     const u32 w = ram[p1_xfer & (P1_RAM_HW - 1)] | (u32)ram[(p1_xfer + 1) & (P1_RAM_HW - 1)] << 16;
     p1_xfer = (p1_xfer + 2) & (P1_RAM_HW - 1);
     return w;

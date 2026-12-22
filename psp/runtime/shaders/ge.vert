@@ -30,6 +30,7 @@ void main() {
     if ((fl & F_THROUGH) != 0) {
         vec2 p = (a_pos.xy) / rt.xy * 2.0 - 1.0;
         gl_Position = vec4(p, a_pos.z / 65535.0, 1.0);
+        gl_ClipDistance[0] = 1.0;
         v_uv = vec3(a_uv * tex_inv.xy * tex_inv.zw, 1.0);
         v_col = (fl & F_HASCOL) != 0 ? a_col : mat_amb;
         v_spc = vec3(0.0);
@@ -43,6 +44,9 @@ void main() {
     gl_Position.xy = (scr / rt.xy * 2.0 - 1.0) * clip.w;
     gl_Position.z = vp.z * vp_scale.w + vp.w * vp_center.w;     // see ge.c: the cancelling terms worked out in double
     gl_Position.w = clip.w;
+    // the GE cuts triangles at the near plane, z = -w (depth clamp is on, so Vulkan's own cut is off; the behaviour is
+    // PPSSPP's 8b84fd5). A hair of slack keeps flat art drawn exactly on the plane
+    gl_ClipDistance[0] = clip.z + clip.w + 1e-5 * abs(clip.w);
     vec3 n = (fl & F_HASNRM) != 0 ? a_nrm : vec3(0.0, 0.0, 1.0);
     if ((fl & F_REVN) != 0) n = -n;
     vec3 wn = normalize(mat3(world) * n);

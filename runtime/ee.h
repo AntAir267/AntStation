@@ -50,6 +50,8 @@ int cop0_cond(CPU *c);
 int vu0_busy(CPU *c);
 u32 vu0_cfc2(CPU *c, int n);
 void vu0_ctc2(CPU *c, int n, u32 v);
+void vu0_macro(CPU *c, u32 w);          /* vu0_macro.c */
+#define VU0_MACRO(c, w) vu0_macro(c, w)
 
 /* interrupt delivery at loop back-edges: a host timer sets g_irq_due (runtime/kernel.c) */
 extern volatile int g_irq_due;

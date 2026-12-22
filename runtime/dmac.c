@@ -64,14 +64,33 @@ static void to_device(int ch, const u8 *p, u32 qwc) {
     if (ch == 2) { giflog(p, qwc); }
     switch (ch) {
     case 0: case 1: vif_write(ch, (const u32 *)p, qwc * 4); break;
-    case 2: gif_write_path3(p, qwc); break;
+    case 2: { void hw_path3_sent(u32 qwc); hw_path3_sent(qwc); gif_write_path3(p, qwc); break; }
     case 4: ipu_in(p, qwc); break;
     default: LOG("DMA ch%d: %u qwords to an unhandled device", ch, qwc);
     }
 }
 
+/* The MFIFO (D_CTRL.MFD 2: VIF1, 3: GIF): channel 8 fills a ring in main memory (D_RBOR, D_RBSR) and the drain channel's chain runs out
+   of it, waiting while the ring holds less than the next tag and its data. Transfers here finish at once, so a drain whose STR is
+   still set is one that waits: it goes on when the next channel 8 transfer ends (after ps2-native-recomp's dmac.cpp up to 4be59c6, NOTICE). Stall control (D_CTRL.STS/STD) is
+   not done. */
+static int mfifo_channel(const u8 *ee_regs) { const u32 mfd = *(const u32 *)(ee_regs + 0xe000) >> 2 & 3; return mfd == 2 ? 1 : mfd == 3 ? 2 : -1; }
+static int ring_full;            /* set while a waiting drain is restarted after a transfer that filled the ring to the last qword:
+                                    the write address then equals TADR, as when it's empty */
+static u32 ring(const u8 *ee_regs, u32 a) { return *(const u32 *)(ee_regs + 0xe050) | (a & *(const u32 *)(ee_regs + 0xe040)); }
+
+/* one qword to the scratchpad where channel 9's SADR stands, which moves on */
+static void spr_put(u8 *ee_regs, const u8 *qw) {
+    u32 *sadr = reg(ee_regs, 9, SADR);
+    memcpy(g_spr + (*sadr & 0x3ff0), qw, 16);
+    *sadr = (*sadr + 16) & 0x3ff0;
+}
 static void spr_copy(u8 *ee_regs, int ch, u32 madr, u32 qwc) {
     u32 *sadr = reg(ee_regs, ch, SADR);
+    if (ch == 8 && mfifo_channel(ee_regs) >= 0) {
+        for (u32 i = 0; i < qwc; i++) { memcpy(dma_ptr(ring(ee_regs, madr + i * 16), 16), g_spr + (*sadr & 0x3ff0), 16); *sadr = (*sadr + 16) & 0x3ff0; }
+        return;
+    }
     u8 *ram = dma_ptr(madr, qwc * 16);
     for (u32 i = 0; i < qwc; i++) {
         u8 *s = g_spr + (*sadr & 0x3ff0);
@@ -88,7 +107,8 @@ static void transfer_normal(u8 *ee_regs, int ch) {
     else if (ch == 1 && !(*reg(ee_regs, ch, CHCR) & 1)) gif_read_local(dma_ptr(madr, qwc * 16), qwc);   /* VIF1 DIR = 0: from the GS */
     else if (ch == 3) ipu_out(dma_ptr(madr, qwc * 16), qwc);
     else to_device(ch, dma_ptr(madr, qwc * 16), qwc);
-    *reg(ee_regs, ch, MADR) = madr + qwc * 16;
+    madr += qwc * 16;
+    *reg(ee_regs, ch, MADR) = ch == 8 && mfifo_channel(ee_regs) >= 0 ? ring(ee_regs, madr) : madr;      /* a game reads it for the room left */
     *reg(ee_regs, ch, QWC) = 0;
 }
 
@@ -107,25 +127,44 @@ static void transfer_interleave(u8 *ee_regs, int ch) {
     *reg(ee_regs, ch, QWC) = 0;
 }
 
-static void transfer_chain(u8 *ee_regs, int ch) {
+/* 1: the chain ended; 0: it waits for the MFIFO */
+static int transfer_chain(u8 *ee_regs, int ch) {
     u32 *chcr = reg(ee_regs, ch, CHCR);
     u32 tadr = *reg(ee_regs, ch, TADR);
     int asp = (*chcr >> 4) & 3;
     int tte = (*chcr >> 6) & 1, tie = (*chcr >> 7) & 1;
     /* a chain may start with data left over from a previous tag (QWC != 0) */
     if (*reg(ee_regs, ch, QWC) & 0xffff) transfer_normal(ee_regs, ch);
+    const int mfifo = ch == mfifo_channel(ee_regs);
     for (int guard = 0; guard < 1000000; guard++) {
+        if (mfifo) tadr = ring(ee_regs, tadr);
         const u8 *t = dma_ptr(tadr, 16);
         u64 tag; memcpy(&tag, t, 8);
         u32 qwc = tag & 0xffff, id = (tag >> 28) & 7, irq = (tag >> 31) & 1;
+        const int in_ring = mfifo && id != 0 && id != 3 && id != 4;       /* refe, ref and refs point outside the ring */
+        if (mfifo) {
+            const u32 last = *(u32 *)(ee_regs + 0xe040) | 15;
+            u32 held = (ring(ee_regs, *reg(ee_regs, 8, MADR)) - tadr) & last;
+            if (!held && ring_full) held = last + 1;
+            ring_full = 0;
+            if (!held || held < 16 + (in_ring ? qwc * 16 : 0)) {
+                *reg(ee_regs, ch, TADR) = tadr;
+                *reg(ee_regs, ch, QWC) = 0;
+                *chcr = (*chcr & ~0x30u) | (u32)asp << 4;
+                *(u32 *)(ee_regs + 0xe010) |= 1u << 14;                   /* D_STAT.MEIS: the MFIFO ran empty */
+                return 0;
+            }
+        }
         u32 addr = (u32)(tag >> 32) & 0x7ffffff0u;
         if (tag >> 63) addr |= 0x80000000u;
         *chcr = (*chcr & 0xffff) | (u32)(tag & 0xffff0000u);      /* the last tag shows in CHCR's upper half */
         if (tte && (ch == 0 || ch == 1)) vif_write(ch, (const u32 *)(t + 8), 2);
+        else if (tte && ch == 9) spr_put(ee_regs, t);              /* toSPR: the whole tag goes ahead of its data (ps2-native-recomp
+                                                                      04a9d02, NOTICE; PCSX2 SPR.cpp does the same) */
         u32 data = tadr + 16, next = 0;
         int end = 0;
         switch (id) {
-        case 0: data = addr; end = 1; break;                       /* refe */
+        case 0: data = addr; next = tadr + 16; end = 1; break;     /* refe */
         case 1: next = tadr + 16 + qwc * 16; break;                /* cnt */
         case 2: next = addr; break;                                /* next */
         case 3: case 4: data = addr; next = tadr + 16; break;      /* ref, refs */
@@ -137,13 +176,14 @@ static void transfer_chain(u8 *ee_regs, int ch) {
             break;
         case 6:                                                    /* ret */
             if (asp) { asp--; next = *reg(ee_regs, ch, asp ? ASR1 : ASR0); }
-            else end = 1;
+            else { next = tadr; end = 1; }
             break;
-        case 7: end = 1; break;                                    /* end */
+        case 7: next = tadr; end = 1; break;                       /* end: TADR stays on the tag (Play! Dmac_Channel.cpp) */
         }
         if (ch == 2 && giflog_on()) LOG("giflog tag id %u qwc %u addr %08x (at %08x)", id, qwc, data, tadr);
         if (qwc) {
             if (ch == 9) spr_copy(ee_regs, ch, data, qwc);
+            else if (in_ring) for (u32 i = 0; i < qwc; i++) to_device(ch, dma_ptr(ring(ee_regs, data + i * 16), 16), 1);
             else to_device(ch, dma_ptr(data, qwc * 16), qwc);
         }
         *reg(ee_regs, ch, MADR) = data + qwc * 16;
@@ -153,13 +193,17 @@ static void transfer_chain(u8 *ee_regs, int ch) {
     *reg(ee_regs, ch, TADR) = tadr;
     *reg(ee_regs, ch, QWC) = 0;
     *chcr = (*chcr & ~0x30u) | (u32)asp << 4;
+    return 1;
 }
 
 void dmac_start(u8 *ee_regs, int ch) {
     u32 *chcr = reg(ee_regs, ch, CHCR);
     u32 mode = (*chcr >> 2) & 3;
+    const u32 from = *reg(ee_regs, ch, MADR), sent = *reg(ee_regs, ch, QWC) & 0xffff;
     if (*(u32 *)(ee_regs + 0xe000) & 1 || 1) {              /* D_CTRL.DMAE [guess: always on] */
-        if (mode == 1 && ch != 8) transfer_chain(ee_regs, ch);
+        if ((mode == 1 || mode == 3) && ch != 8) {                /* 3 is reserved and runs as a chain (ps2-native-recomp ebf1697, NOTICE) */
+            if (!transfer_chain(ee_regs, ch)) return;             /* waits for the MFIFO: STR stays set, no interrupt yet */
+        }
         else if (mode == 2) transfer_interleave(ee_regs, ch);
         else transfer_normal(ee_regs, ch);
     }
@@ -167,4 +211,13 @@ void dmac_start(u8 *ee_regs, int ch) {
     if (ch == 1) { void gif_vif1_idle(void); gif_vif1_idle(); }   /* VIF1's list ended: PATH3 held behind the mask may go */
     *(u32 *)(ee_regs + 0xe010) |= 1u << ch;                  /* D_STAT channel done */
     k_dmac_raise(ch);
+    if (ch == 8) {
+        const int drain = mfifo_channel(ee_regs);
+        if (drain >= 0 && (*reg(ee_regs, drain, CHCR) & 0x100u)) {
+            const u32 last = *(u32 *)(ee_regs + 0xe040) | 15;
+            ring_full = ((from - ring(ee_regs, *reg(ee_regs, drain, TADR))) & last) + sent * 16 == last + 1;
+            dmac_start(ee_regs, drain);
+            ring_full = 0;
+        }
+    }
 }

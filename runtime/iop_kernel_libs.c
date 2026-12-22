@@ -77,7 +77,11 @@ static void ret1(IopCpu *c) { c->r[2] = 1; }
 static void RegisterLibraryEntries(IopCpu *c) {
     char name[9] = { 0 };
     memcpy(name, iop_ram_ptr(A(0) + 12), 8);
-    iop_register_library(name, A(0));
+    c->r[2] = iop_register_library(name, A(0)) ? 0 : (u32)-200;    /* KE_LIBRARY_FOUND */
+}
+static void ReleaseLibraryEntries(IopCpu *c) {
+    char name[9] = { 0 };
+    if (A(0)) { memcpy(name, iop_ram_ptr(A(0) + 12), 8); iop_release_library(name, A(0)); }
     c->r[2] = 0;
 }
 
@@ -847,7 +851,7 @@ void iop_install_libraries(void) {
 
     iop_register_hle_library("loadcore", 0x0101);
     iop_register_hle("loadcore", 4, "FlushIcache", ret0); iop_register_hle("loadcore", 5, "FlushDcache", ret0);
-    DEF("loadcore", 6, RegisterLibraryEntries); iop_register_hle("loadcore", 7, "ReleaseLibraryEntries", ret0);
+    DEF("loadcore", 6, RegisterLibraryEntries); DEF("loadcore", 7, ReleaseLibraryEntries);
     iop_register_hle("loadcore", 12, "QueryBootMode", ret0); iop_register_hle("loadcore", 27, "SetRebootTimeLibraryHandlingMode", ret0);
 
     iop_register_hle_library("intrman", 0x0102);

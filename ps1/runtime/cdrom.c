@@ -56,7 +56,15 @@ int cd_open(int n, const char *path) {
     const long sz = ftell(f);
     Disc *d = &discs[n];
     d->f = f;
-    d->sector_size = (sz % 2352 == 0) ? 2352 : 2048;
+    /* a raw image starts with a sector's sync bytes, a 2048-byte one has the volume descriptor at sector 16; the length only decides
+       when neither shows (a raw dump may have bytes over at its end) */
+    static const u8 sync[12] = { 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0 };
+    u8 head[12] = { 1 }, pvd[6] = { 0 };
+    fseek(f, 0, SEEK_SET);
+    const int raw = fread(head, 1, 12, f) == 12 && !memcmp(head, sync, 12);
+    fseek(f, 16 * 2048, SEEK_SET);
+    const int cooked = fread(pvd, 1, 6, f) == 6 && !memcmp(pvd + 1, "CD001", 5);
+    d->sector_size = raw ? 2352 : cooked ? 2048 : sz % 2352 == 0 ? 2352 : 2048;
     d->sectors = (u32)(sz / d->sector_size);
     if (n >= n_discs) n_discs = n + 1;
     ps1_logf("cd: disc %d: %s, %u sectors of %u bytes\n", n + 1, bin, d->sectors, d->sector_size);
@@ -166,6 +174,8 @@ static int q_n;                                 /* responses waiting: queue[0] i
 static u8 index_reg, ie = 0x1f, iflag, params[16], n_params, resp[16], resp_n, resp_i;
 static u8 mode, stat_byte = 0x02, filter_file, filter_chan, mute;
 static u32 setloc_lba, read_lba, cur_lba;
+static int setloc_new;                          /* a Setloc no seek or read has used yet */
+static int seeking;                             /* a read is on its way to its first sector */
 static int reading, play, held;                 /* reading: 1 = ReadN/ReadS sector stream */
 static u8 sector[2352], data_buf[2352];
 static u32 data_len, data_i, data_ready;
@@ -224,13 +234,15 @@ int (*ps1_cd_sector_hook)(u32 lba, u8 out[2352]);
 int ps1_cd_log;
 static void sector_event(s64 due) {
     if (!(ps1_cd_sector_hook ? ps1_cd_sector_hook(read_lba, sector) : cd_read_sector(cur_disc, read_lba, sector))) {
-        reading = 0;
-        stat_byte = (stat_byte & ~0x20) | 0x01;
+        reading = seeking = 0;
+        stat_byte = (stat_byte & ~0x60) | 0x01;
         u8 e[2] = { stat_byte, 0x04 };
         push_resp(5, e, 2, 1);
         return;
     }
     cur_lba = read_lba++;
+    seeking = 0;
+    stat_byte = (stat_byte & ~0x40) | 0x20;
     next_sector = due + ((mode & 0x80) ? SECTOR_1X / 2 : SECTOR_1X);   /* the drive's own rate (from when it was due) */
     const u8 sm = sector[18];
     const int rt_audio = sector[15] == 2 && (sm & 0x04) && (sm & 0x40);
@@ -243,7 +255,6 @@ static void sector_event(s64 due) {
     if (mode & 0x20) { memcpy(data_buf, sector + 12, 2340); data_len = 2340; }
     else { memcpy(data_buf, sector + 24, 2048); data_len = 2048; }
     data_ready = 1;
-    stat_byte |= 0x20;
     resp1(1, stat_byte, 1);
 }
 
@@ -263,6 +274,22 @@ void cdrom_event(void) {
     schedule();
 }
 
+/* the disc's region letter from its boot program's name (SYSTEM.CNF: SCUS/SLUS America, SCES/SLES Europe, else Japan) */
+static char region(void) {
+    static int for_disc = -1; static char r = 'I';
+    if (for_disc == cur_disc) return r;
+    for_disc = cur_disc; r = 'I';
+    u32 lba, size; u8 d[2049] = { 0 };
+    if (iso_find(cur_disc, "SYSTEM.CNF", &lba, &size) && read_data(cur_disc, lba, d)) {
+        d[size < 2048 ? size : 2048] = 0;
+        for (char *p = (char *)d; *p; p++) {
+            if (!strncasecmp(p, "SCUS", 4) || !strncasecmp(p, "SLUS", 4)) { r = 'A'; break; }
+            if (!strncasecmp(p, "SCES", 4) || !strncasecmp(p, "SLES", 4)) { r = 'E'; break; }
+        }
+    }
+    return r;
+}
+
 static void command(u8 cmd) {
     n_cmds++;
     last_cmd = cmd;
@@ -270,22 +297,31 @@ static void command(u8 cmd) {
     switch (cmd) {
     case 0x01: resp1(3, st, FIRST_DELAY); stat_byte &= ~0x10; break;          /* Getstat (clears shell open) */
     case 0x02:                                                                 /* Setloc */
+        for (int i = 0; i < 3; i++) if ((params[i] & 15) > 9 || params[i] > (i == 0 ? 0x99 : i == 1 ? 0x59 : 0x74)) {
+            u8 e[2] = { (u8)(st | 1), 0x10 };                                  /* not a time: an error, the target stays (as DuckStation) */
+            push_resp(5, e, 2, FIRST_DELAY);
+            goto done;
+        }
         setloc_lba = (unbcd(params[0]) * 60 + unbcd(params[1])) * 75 + unbcd(params[2]) - 150;
+        setloc_new = 1;
         resp1(3, st, FIRST_DELAY);
         break;
     case 0x03: if (ps1_cd_log) ps1_logf("cdreq: field %d Play lba %u\n", ps1_frames, setloc_lba); play = 1; stat_byte |= 0x80; resp1(3, stat_byte, FIRST_DELAY); break;
     case 0x06: case 0x1b:                                                      /* ReadN / ReadS */
         if (ps1_cd_log) ps1_logf("cdreq: field %d %s lba %u mode %02x\n", ps1_frames, cmd == 6 ? "ReadN" : "ReadS", setloc_lba, mode);
-        read_lba = setloc_lba;
-        reading = 1;
+        /* already streaming, and no new place asked for (or the very next sector): the stream goes on as it is */
+        if (reading && (!setloc_new || setloc_lba == read_lba)) { setloc_new = 0; resp1(3, stat_byte, FIRST_DELAY); break; }
+        if (setloc_new) read_lba = setloc_lba;                                 /* else from where the drive is */
+        setloc_new = 0;
+        reading = seeking = 1;
         xa_reset();
-        stat_byte = (stat_byte | 0x02 | 0x20) & ~0x80;
+        stat_byte = (stat_byte | 0x02 | 0x40) & ~0xa0;                         /* seeking until the first sector is in, then reading */
         resp1(3, stat_byte, FIRST_DELAY);
         next_sector = ps1_cpu.cycles + FIRST_DELAY + (s64)(PS1_CPU_HZ / 30);
         break;
     case 0x07: stat_byte |= 0x02; resp1(3, st, FIRST_DELAY); resp1(2, stat_byte, 400000); break;
     case 0x08:                                                                 /* Stop */
-        reading = play = 0;
+        reading = play = seeking = 0;
         resp1(3, st, FIRST_DELAY);
         stat_byte &= ~0xe2;
         resp1(2, stat_byte, 2000000);
@@ -293,13 +329,13 @@ static void command(u8 cmd) {
     case 0x09: {                                                               /* Pause */
         const int was = reading || play;
         resp1(3, st, FIRST_DELAY);
-        reading = play = 0;
+        reading = play = seeking = 0;
         stat_byte &= ~0xe0;
         resp1(2, stat_byte, was ? ((mode & 0x80) ? 1000000 : 2000000) : 7000);
         break;
     }
     case 0x0a:                                                                 /* Init */
-        reading = play = 0;
+        reading = play = seeking = 0;
         mode = 0;
         stat_byte = 0x02;
         resp1(3, stat_byte, FIRST_DELAY);
@@ -312,7 +348,10 @@ static void command(u8 cmd) {
         filter_file = params[0]; filter_chan = params[1]; resp1(3, st, FIRST_DELAY); break;
     case 0x0e: mode = params[0]; resp1(3, st, FIRST_DELAY); break;
     case 0x0f: { u8 r[5] = { st, mode, 0, filter_file, filter_chan }; push_resp(3, r, 5, FIRST_DELAY); break; }
-    case 0x10: push_resp(3, sector + 12, 8, FIRST_DELAY); break;               /* GetlocL: header + subheader */
+    case 0x10:                                                                 /* GetlocL: header + subheader, an error while seeking */
+        if (seeking) { u8 e[2] = { (u8)(st | 1), 0x80 }; push_resp(5, e, 2, FIRST_DELAY); }
+        else push_resp(3, sector + 12, 8, FIRST_DELAY);
+        break;
     case 0x11: {                                                               /* GetlocP */
         /* track, index, the time within the track, then the time on the disc [verified: ps1-tests cdrom/getloc's console log]:
            in the 2 s before track 1 the index is 0 and the track time counts down to 0; the lead-out is track AAh with its own
@@ -338,7 +377,7 @@ static void command(u8 cmd) {
     }
     case 0x15: case 0x16:                                                      /* SeekL / SeekP */
         if (ps1_cd_log) ps1_logf("cdreq: field %d Seek%c lba %u\n", ps1_frames, cmd == 0x15 ? 'L' : 'P', setloc_lba);
-        reading = 0;
+        reading = seeking = setloc_new = 0;
         read_lba = cur_lba = setloc_lba;
         stat_byte = (stat_byte | 0x02) & ~0xe0;
         resp1(3, stat_byte, FIRST_DELAY);
@@ -348,9 +387,9 @@ static void command(u8 cmd) {
         if (params[0] == 0x20) { u8 r[4] = { 0x94, 0x09, 0x19, 0xc0 }; push_resp(3, r, 4, FIRST_DELAY); }
         else resp1(3, st, FIRST_DELAY);
         break;
-    case 0x1a:                                                                 /* GetID: licensed Mode 2, Japan */
+    case 0x1a:                                                                 /* GetID: licensed Mode 2, the disc's region */
         resp1(3, st, FIRST_DELAY);
-        if (n_discs) { u8 r[8] = { 0x02, 0x00, 0x20, 0x00, 'S', 'C', 'E', 'I' }; push_resp(2, r, 8, 20000); }
+        if (n_discs) { u8 r[8] = { 0x02, 0x00, 0x20, 0x00, 'S', 'C', 'E', (u8)region() }; push_resp(2, r, 8, 20000); }
         else { u8 r[8] = { 0x08, 0x40, 0, 0, 0, 0, 0, 0 }; push_resp(5, r, 8, 20000); }
         break;
     case 0x1e: resp1(3, st, FIRST_DELAY); resp1(2, stat_byte, 1000000); break;    /* ReadTOC */
@@ -361,6 +400,7 @@ static void command(u8 cmd) {
         break;
     }
     }
+done:
     n_params = 0;
     schedule();
 }

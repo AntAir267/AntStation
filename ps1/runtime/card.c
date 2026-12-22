@@ -87,13 +87,12 @@ const u8 *card_sector(int port, u32 s) { return img[port & 1] + (s & 0x3ff) * 12
 int card_write_sector(int port, u32 s, const u8 *d) {
     if (!card_present(port)) return 0;
     port &= 1; s &= 0x3ff;
-    memcpy(img[port] + s * 128, d, 128);
-    flag[port] = 0;
     FILE *f = fopen(path[port], "r+b");
-    if (!f) { ps1_logf("card: can't write %s\n", path[port]); return 0; }
-    fseek(f, (long)s * 128, SEEK_SET);
-    fwrite(d, 1, 128, f);
-    fclose(f);
+    int ok = f && !fseek(f, (long)s * 128, SEEK_SET) && fwrite(d, 1, 128, f) == 128;
+    if (f && fclose(f)) ok = 0;
+    if (!ok) { ps1_logf("card: can't write %s: %s\n", path[port], strerror(errno)); return 0; }
+    memcpy(img[port] + s * 128, d, 128);             /* only what the file holds: a failed write is told to the game (sio.c) */
+    flag[port] = 0;
     return 1;
 }
 

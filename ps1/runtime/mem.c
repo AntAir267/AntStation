@@ -8,9 +8,10 @@
    the value, which ps1-tests' io-access-bitwidth shows most registers do); the SPU and CD-ROM take their own sizes. */
 #include "ps1.h"
 
-static u8 ram[PS1_RAM_SIZE];
+/* 4 bytes over: a misaligned access at the very end (no address errors are raised) stays inside */
+static u8 ram[PS1_RAM_SIZE + 4];
 u8 *ps1_ram = ram;
-u8 ps1_scratch[1024];
+u8 ps1_scratch[1024 + 4];
 u8 *ps1_scratch_ptr = ps1_scratch;
 static u32 memctrl[9], ram_size = 0x00000b88, cache_ctrl;
 static u32 exp2_post;

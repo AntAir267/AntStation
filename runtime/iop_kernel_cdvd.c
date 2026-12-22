@@ -50,6 +50,10 @@
 #define ERR_EOM 0x32u                     /* SCECdErEOM: past the end of the disc */
 #define STAT_PAUSE 0x0Au                  /* SCECdStatPause */
 #define STAT_READ 0x06u                   /* SCECdStatRead */
+#define STAT_SEEK 0x12u                   /* SCECdStatSeek */
+#define DISK_NOT_READY 6u                 /* SCECdNotReady */
+#define FUNC_SEEK 4u                      /* SCECdFuncSeek, the callback's argument */
+#define SEEK_US 20000u                    /* [guess: a console's seek depends on the distance] */
 #define DISK_COMPLETE 2u                  /* SCECdComplete (sceCdDiskReady) */
 #define TYPE_PS2CD 0x12u
 #define TYPE_PS2DVD 0x14u
@@ -59,6 +63,8 @@ typedef struct CdState {
     int busy;
     u32 callback, error, mmode;
     int waiters[64], n_waiters;
+    u32 answer[64];                       /* what each waiter's call answers */
+    int seeking;
     u64 read_start;
     u32 read_sectors;
     u32 reads, sectors_read;              /* for the log and tests */
@@ -74,16 +80,25 @@ static u32 image_sectors(void) {
     return (u32)((u64)st.st_size / SECTOR);
 }
 
-static void finish_read(void) {
-    cd.busy = 0;
+static void finish(u32 func) {
+    cd.busy = cd.seeking = 0;
     cd.read_sectors = 0;
     for (int i = 0; i < cd.n_waiters; i++) {
         IopThread *t = iop_thread(cd.waiters[i]);
-        if (t && t->wait == W_HLE) iop_wake(t, 0);
+        if (t && t->wait == W_HLE) iop_wake(t, cd.answer[i]);
     }
     if (cd.n_waiters) iop_reschedule();
     cd.n_waiters = 0;
-    if (cd.callback) iop_call_guest(cd.callback, FUNC_READ, 0, 0, 0);
+    if (cd.callback) iop_call_guest(cd.callback, func, 0, 0, 0);
+}
+static void seek_job(const IopJob *j) { (void)j; finish(FUNC_SEEK); }
+/* the calling thread sleeps until the running command ends, then its call answers `answer` */
+static void wait_done(IopCpu *c, u32 answer) {
+    c->r[2] = answer;
+    if (!cd.busy || !iop_current() || iop_in_interrupt()) return;
+    if (cd.n_waiters >= 64) return;                      /* no place to be woken from: answer at once */
+    cd.answer[cd.n_waiters] = answer; cd.waiters[cd.n_waiters++] = iop_current()->id;
+    iop_block(c, W_HLE, 0);
 }
 
 /* the read is due: the sectors into IOP memory, then the waiters and the callback */
@@ -99,7 +114,7 @@ static void read_job(const IopJob *j) {
         if (n > first) memcpy(g_iop_ram, buf + first, n - first);
         cd.sectors_read += sectors;
     } else LOG("[iop] cdvd read lsn %u, %u sectors: error %#x", lsn, sectors, cd.error);
-    finish_read();
+    finish(FUNC_READ);
 }
 
 static int start_read(u32 lsn, u32 sectors, u32 buffer) {
@@ -149,15 +164,21 @@ static void sceCdSearchFile(IopCpu *c) {
 /* (mode): 1 and 17 ask without waiting (1 = a read runs); every other mode waits for the read to end, 0 */
 static void sceCdSync(IopCpu *c) {
     if (A(0) == 1 || A(0) == 17) { c->r[2] = cd.busy ? 1u : 0u; return; }
-    c->r[2] = 0;
-    if (!cd.busy || !iop_current() || iop_in_interrupt()) return;
-    if (cd.n_waiters < 64) cd.waiters[cd.n_waiters++] = iop_current()->id;
-    iop_block(c, W_HLE, 0);
+    wait_done(c, 0);
+}
+/* (lsn): runs like a read, without data: busy until the head is there, then the callback */
+static void sceCdSeek(IopCpu *c) {
+    if (cd.busy) { c->r[2] = 0; return; }
+    cd.busy = cd.seeking = 1;
+    cd.error = 0;
+    iop_schedule(iop_now() + iop_usec_to_cycles(SEEK_US), (IopJob){ IOP_JOB_CD_SEEK, A(0), 0, 0, 0 });
+    c->r[2] = 1;
 }
 static void sceCdGetDiskType(IopCpu *c) { c->r[2] = image_sectors() > CD_MAX_SECTORS ? TYPE_PS2DVD : TYPE_PS2CD; }
-static void sceCdDiskReady(IopCpu *c) { c->r[2] = DISK_COMPLETE; }
+/* (mode): 1 asks (not ready while a command runs), else waits for it to end */
+static void sceCdDiskReady(IopCpu *c) { if (A(0) == 1) c->r[2] = cd.busy ? DISK_NOT_READY : DISK_COMPLETE; else wait_done(c, DISK_COMPLETE); }
 static void sceCdTrayReq(IopCpu *c) { if (A(1)) iop_write32(A(1), 0); c->r[2] = 1; }
-static void sceCdStatus(IopCpu *c) { c->r[2] = cd.busy ? STAT_READ : STAT_PAUSE; }
+static void sceCdStatus(IopCpu *c) { c->r[2] = cd.seeking ? STAT_SEEK : cd.busy ? STAT_READ : STAT_PAUSE; }
 /* (fn): the old one back; 0 unregisters */
 static void sceCdCallback(IopCpu *c) { c->r[2] = cd.callback; cd.callback = A(0); }
 static void sceCdMmode(IopCpu *c) { cd.mmode = A(0); c->r[2] = 1; }
@@ -165,11 +186,12 @@ static void sceCdMmode(IopCpu *c) { cd.mmode = A(0); c->r[2] = 1; }
 void iop_install_cdvd(void) {
     memset(&cd, 0, sizeof cd);
     iop_register_job(IOP_JOB_CD_READ, read_job);
+    iop_register_job(IOP_JOB_CD_SEEK, seek_job);
     iop_register_hle_library("cdvdman", 0x0101);
     iop_register_hle("cdvdman", 4, "sceCdInit", ret1);
     iop_register_hle("cdvdman", 5, "sceCdStandby", ret1);
     DEF(6, sceCdRead);
-    iop_register_hle("cdvdman", 7, "sceCdSeek", ret1);
+    DEF(7, sceCdSeek);
     DEF(8, sceCdGetError); DEF(9, sceCdGetToc); DEF(10, sceCdSearchFile); DEF(11, sceCdSync);
     DEF(12, sceCdGetDiskType); DEF(13, sceCdDiskReady); DEF(14, sceCdTrayReq);
     iop_register_hle("cdvdman", 15, "sceCdStop", ret1);

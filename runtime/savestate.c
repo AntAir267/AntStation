@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #ifndef SS_TOOLKIT_VERSION
 #define SS_TOOLKIT_VERSION "unknown"
@@ -64,6 +65,7 @@ int ss_save(const char *path) {
         uint64_t len = wlen;
         ok = wr(f, parts[i].tag, 8) && wr(f, &len, 8) && (len == 0 || wr(f, wbuf, wlen));
     }
+    ok = ok && fflush(f) == 0 && fsync(fileno(f)) == 0;      /* on the disk before it takes the old one's place */
     ok = (fclose(f) == 0) && ok;
     if (!ok || rename(tmp, path)) { remove(tmp); return -1; }
     return 0;

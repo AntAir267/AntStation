@@ -33,17 +33,22 @@ int64_t sched_due;
 void sched_at(int ev, s64 t) { when[ev] = t; resched(&ps1_cpu); }
 s64 sched_when(int ev) { return when[ev]; }
 
+static u32 irq_fresh;                    /* raised since the last exception was taken, not merely still unacknowledged */
 void irq_raise(int n) {
+    if (!(irq_stat & (1u << n))) irq_fresh |= 1u << n;
     irq_stat |= 1u << n;
     if (ps1_cpu.next_event > ps1_cpu.cycles) ps1_cpu.next_event = ps1_cpu.cycles;   /* deliver at the next safe point */
 }
 
 static void vblank_event(CPU *c);
-/* fields at the exact NTSC rate: 263 lines of 2,152.86 cycles (a fractional count), kept as a running sum */
+static double line_cycles(void) { return gpu_pal() ? PS1_PAL_LINE_CYCLES : PS1_LINE_CYCLES; }
+static double field_lines(void) { return gpu_pal() ? PS1_PAL_LINES : PS1_LINES; }
+/* fields at the exact NTSC rate: 263 lines of 2,152.86 cycles (a fractional count), kept as a running sum; PAL's from the
+   first field after the game sets that mode */
 static double field_t;
 static void vblank_next(s64 at) {
     if (!field_t || (s64)field_t != at) field_t = (double)at;
-    field_t += PS1_LINE_CYCLES * PS1_LINES;
+    field_t += line_cycles() * field_lines();
     sched_at(EV_VBLANK, (s64)field_t);
 }
 
@@ -72,7 +77,12 @@ void ps1_event(CPU *c) {
 
 void ps1_check_irq(CPU *c) {
     const u32 sr = c->cop0[12];
-    if ((irq_stat & irq_mask) && (sr & 1) && (sr & 0x400) && !bios_in_exception) bios_take_irq(c);
+    if (!(irq_stat & irq_mask) || !(sr & 1) || !(sr & 0x400)) return;
+    /* inside a handler: only when the game turned interrupts back on there and a new one came (Tomba! 2 waits for a VBLANK inside
+       its VBLANK handler; behaviour from psxrecomp 46d7dd4, our own code) */
+    if (bios_in_exception && (!(irq_stat & irq_mask & irq_fresh) || bios_in_exception >= 4)) return;
+    irq_fresh = 0;
+    bios_take_irq(c);
 }
 
 /* ---------------------------------------------------------------- COP0 */
@@ -107,8 +117,8 @@ static void vblank_event(CPU *c) {
 /* the line inside the field and the time since the line started */
 static double line_now(s64 now, double *in_line) {
     const double t = (double)(now - field_start);
-    const double l = t / PS1_LINE_CYCLES;
-    if (in_line) *in_line = t - (double)(s64)l * PS1_LINE_CYCLES;
+    const double l = t / line_cycles();
+    if (in_line) *in_line = t - (double)(s64)l * line_cycles();
     return l;
 }
 
@@ -125,7 +135,7 @@ static Timer tm[3];
 static double cycles_per_tick(int n) {
     const u32 src = (tm[n].mode >> 8) & 3;
     if (n == 0 && (src & 1)) return gpu_cycles_per_dot();
-    if (n == 1 && (src & 1)) return PS1_LINE_CYCLES;
+    if (n == 1 && (src & 1)) return line_cycles();
     if (n == 2 && (src & 2)) return 8.0;
     return 1.0;
 }

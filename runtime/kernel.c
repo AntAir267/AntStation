@@ -556,7 +556,12 @@ void guest_syscall(CPU *c, u32 pc) {
         WRF32(p + 16, semas[A0].attr); WRF32(p + 20, semas[A0].option);
         RET(A0); break;
     }
-    case 0x4b: WRF32(A0, 1u << 16); RET(0); break;     /* GetOsdConfigParam: English, 4:3 [guess: bit layout from ps2sdk] */
+    case 0x4b: {                                       /* GetOsdConfigParam: English, 4:3 [guess: bit layout from ps2sdk]; PS2_LANGUAGE=0-7:
+                                                          Japanese, English, French, Spanish, German, Italian, Dutch, Portuguese */
+        static int lang = -1;
+        if (lang < 0) { const char *e = getenv("PS2_LANGUAGE"); lang = e && *e >= '0' && *e <= '7' ? *e - '0' : 1; }
+        WRF32(A0, (u32)lang << 16); RET(0); break;
+    }
     case 0x4a: RET(0); break;
     case 0x5c: case 0x5d: case 0x5e: case 0x5f: {      /* Enable/DisableIntcHandler, Enable/DisableDmacHandler */
         Handler *hs = num < 0x5e ? intc_h : dmac_h;

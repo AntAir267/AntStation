@@ -88,6 +88,8 @@ class Image:
             self.sp = struct.unpack_from('<I', d, 0x30)[0] + struct.unpack_from('<I', d, 0x34)[0]
             self.m = d[0x800:0x800 + size]
             self.exe = True
+            # a header may name its addresses in KUSEG; the runtime looks them up in KSEG0
+            self.base, self.entry = (x & 0x1fffffff | 0x80000000 for x in (self.base, self.entry))
         else:
             self.base, self.m = raw_base, d
             self.entry, self.gp, self.bss, self.bss_size, self.sp = raw_base, 0, 0, 0, 0
@@ -612,10 +614,31 @@ class Trans:
             self.ext.add(t)
         return 'guest_fn(0x%08xu)' % t
 
-    def tail(self, t):
+    def fn(self, t):
+        """the C function for t. With RECHECK (a program that writes over its own text) a direct call first looks whether t's first
+        word is still the one translated, as guest_fn does for indirect calls"""
         if not self.direct(t):
-            return '__attribute__((musttail)) return %s(c);' % self.gfn(t)
-        return '__attribute__((musttail)) return %s(c);' % fname(t)
+            return self.gfn(t)
+        return '(RD32(0x%08xu) == 0x%08xu ? %s : guest_fn_slow(0x%08xu))' % (t, self.im.w(t), fname(t), t) if RECHECK else fname(t)
+
+    def tail(self, t):
+        return '__attribute__((musttail)) return %s(c);' % self.fn(t)
+
+    def ra_copy(self, a, rs, entry, end):
+        """rs holds the return address at the jr at a: the function writes it once, before a, as a move from ra, and before that
+        ra is untouched; no call anywhere in the function when rs is a register calls may change"""
+        ws = [x for x in range(entry, end, 4) if x in self.code and rs in (now_dest(self.im.w(x)), delayed_dest(self.im.w(x)))]
+        if len(ws) != 1 or ws[0] >= a:
+            return False
+        m = self.im.w(ws[0])
+        if m >> 26 or m & 63 not in (0x21, 0x25) or {(m >> 21) & 31, (m >> 16) & 31} != {0, 31}:
+            return False
+        # straight down from the entry to the move, so that every way to the jr passes it
+        if any(31 in (now_dest(self.im.w(x)), delayed_dest(self.im.w(x))) or 1 <= self.im.w(x) >> 26 <= 7 or is_jr(self.im.w(x))
+               for x in range(entry, ws[0], 4)):
+            return False
+        calls = any(self.im.w(x) >> 26 == 3 or now_dest(self.im.w(x)) == 31 for x in range(entry, end, 4) if x in self.code)
+        return not calls or 16 <= rs <= 23
 
     def goto(self, t, entry, end, a=None):
         if self.local(t, entry, end):
@@ -714,6 +737,9 @@ class Trans:
             if rs == 31:
                 return tag + '{ %s%s return; }' % (commit(0), ds), None
             tgts = [x for x in self.tables.get(a, (0, []))[1] if self.local(x, entry, end)]
+            if not tgts and self.ra_copy(a, rs, entry, end):      # a return through a copy of ra (RecompOne f4f8a79, NOTICE)
+                self.stats['jr through a copy of ra (returns)'] += 1
+                return tag + '{ %s%s return; }' % (commit(0), ds), None
             out = 'u32 jt = %s; %s%s ' % (self.R(rs), commit(0), ds)
             if tgts:
                 out += 'switch (jt) { ' + ' '.join('case 0x%08x: goto L%08x;' % (x, x) for x in sorted(set(tgts))) + ' } '
@@ -732,12 +758,9 @@ class Trans:
             return tag + '{ ' + s + ' }', a + 8
         if op == 3:                      # jal
             s = 'c->r[31] = 0x%08xu; %s%s ' % (a + 8, commit(31), ds)
-            if self.direct(t):
-                s += '%s(c);' % fname(t)
-            else:
-                if t not in self.entry_set:
-                    self.stats['jal outside the program (overlays)'] += 1
-                s += '%s(c);' % self.gfn(t)
+            if not self.direct(t) and t not in self.entry_set:
+                self.stats['jal outside the program (overlays)'] += 1
+            s += '%s(c);' % self.fn(t)
             return tag + s, a + 8
         if op == 2 or k == 'j':
             if t in self.entry_set and not self.local(t, entry, end):
@@ -750,7 +773,7 @@ class Trans:
             s += 'c->r[31] = 0x%08xu; ' % (a + 8)       # the R3000 links whether or not the branch is taken
         s += commit(31 if link else 0)
         if link and t in self.entry_set:
-            s += '%s if (t) { %s(c); goto L%08x; } }' % (ds, fname(t) if self.direct(t) else self.gfn(t), a + 8)
+            s += '%s if (t) { %s(c); goto L%08x; } }' % (ds, self.fn(t), a + 8)
             self.need.add(a + 8)
             return tag + s, a + 8
         s += '%s if (t) { %s } }' % (ds, self.goto(t, entry, end, a))
@@ -941,6 +964,9 @@ def read_entries(path):
     return out
 
 
+RECHECK = False                 # --recheck: direct calls check their target's first word in RAM
+
+
 def translate(path, out, config=None, raw_base=None, entries_file=None, quiet=False):
     if config:
         load_config(config)
@@ -1034,8 +1060,10 @@ def main():
         i = args.index('--raw'); raw = int(args[i + 1], 16); del args[i:i + 2]
     if '--entries' in args:
         i = args.index('--entries'); entries = args[i + 1]; del args[i:i + 2]
+    global FN, RECHECK
+    if '--recheck' in args:
+        RECHECK = True; args.remove('--recheck')
     if '--name' in args:
-        global FN
         i = args.index('--name'); OVL['name'] = args[i + 1]; del args[i:i + 2]
         FN = 'f_%s_' % OVL['name']
     if len(args) < 2:

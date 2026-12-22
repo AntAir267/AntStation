@@ -145,7 +145,7 @@ static u8 card_byte(int port, int i, u8 h, int *ack) {
         *ack = 0;
         if (c->sector > 0x3ff) return 0xff;
         if (c->chk) return 0x4e;
-        card_write_sector(port, c->sector, c->buf);
+        if (!card_write_sector(port, c->sector, c->buf)) return 0x4e;      /* the host couldn't: a bad write, not a good one */
         n_card_writes++;
         return 0x47;
     }

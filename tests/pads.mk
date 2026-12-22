@@ -4,7 +4,7 @@ O ?= work/pads
 CC ?= clang
 $(O)/pads_test: tests/pads_test.c runtime/pads.c runtime/pads.h
 	mkdir -p $(O)
-	$(CC) -O1 -g -Wall -I$(SDL3)/include -o $@ tests/pads_test.c runtime/pads.c -L$(SDL3)/lib -lSDL3 -Wl,-rpath,$(abspath $(SDL3))/lib
+	$(CC) -O1 -g -Wall -I$(SDL3)/include -o $@ tests/pads_test.c runtime/pads.c -L$(SDL3)/lib -lSDL3 -lm -Wl,-rpath,$(abspath $(SDL3))/lib
 check: $(O)/pads_test
 	SDL_VIDEODRIVER=dummy $(O)/pads_test
 .PHONY: check

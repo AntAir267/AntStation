@@ -133,7 +133,12 @@ static void test_info(void) {
     EQ(g_iop_ram[TOC] | g_iop_ram[TOC + 1023], 0, "sceCdGetToc: a CD's 1024 bytes written");
     EQ(g_iop_ram[TOC + 1024], 0xAA, "sceCdGetToc: nothing past 1024 bytes for a CD");
     EQ(hcall(5, 0, 0, 0, 0), 1, "sceCdStandby answers 1");
-    EQ(hcall(7, 30, 0, 0, 0), 1, "sceCdSeek answers 1");
+    EQ(hcall(7, 30, 0, 0, 0), 1, "sceCdSeek starts");
+    EQ(hcall(13, 1, 0, 0, 0), 6, "sceCdDiskReady(1) while it seeks: not ready");
+    EQ(hcall(28, 0, 0, 0, 0), 0x12, "sceCdStatus while it seeks");
+    EQ(hcall(6, DATA_LSN, 1, BUF, 0), 0, "sceCdRead while it seeks answers 0");
+    iop_core_run_until(iop_now() + IOP_CLOCK / 10);
+    EQ(hcall(13, 1, 0, 0, 0), 2, "sceCdDiskReady(1) after the seek: complete");
     EQ(hcall(15, 0, 0, 0, 0), 1, "sceCdStop answers 1");
     EQ(hcall(8, 0, 0, 0, 0), 0, "sceCdGetError: none");
 
@@ -166,6 +171,7 @@ static void test_async_read(void) {
     EQ(iop_cdvd_busy(), 1, "a read runs");
     EQ(hcall(6, DATA_LSN, 1, BUF, 0), 0, "sceCdRead while busy answers 0");
     EQ(hcall(11, 1, 0, 0, 0), 1, "sceCdSync(1): busy");
+    EQ(hcall(13, 1, 0, 0, 0), 6, "sceCdDiskReady(1) while a read runs: not ready");
     EQ(hcall(28, 0, 0, 0, 0), 0x06, "sceCdStatus busy: reading");
     const u64 due = t0 + base_time + 3 * per_sector;
     iop_core_run_until(due - 64);
@@ -189,11 +195,16 @@ static void test_async_read(void) {
     EQ(g_iop_ram[BUF], 0x55, "a failed read writes nothing");
     EQ(iop_ram32(FLAGS + 0x14), 2, "the callback runs for a failed read too");
 
+    EQ(hcall(7, 30, 0, 0, 0), 1, "sceCdSeek with a callback");
+    iop_core_run_until(iop_now() + IOP_CLOCK / 10);
+    EQ(iop_ram32(FLAGS + 0x14), 3, "the callback runs for a seek");
+    EQ(iop_ram32(FLAGS + 0x10), 4, "with 4 (SCECdFuncSeek)");
+
     /* 0 unregisters */
     EQ(hcall(37, 0, 0, 0, 0), CB, "sceCdCallback(0) answers the old callback");
     EQ(hcall(6, DATA_LSN, 1, BUF, 0), 1, "sceCdRead with no callback");
     iop_core_run_until(iop_now() + base_time + per_sector + 2000);
-    EQ(iop_ram32(FLAGS + 0x14), 2, "no callback after sceCdCallback(0)");
+    EQ(iop_ram32(FLAGS + 0x14), 3, "no callback after sceCdCallback(0)");
     EQ(hcall(8, 0, 0, 0, 0), 0, "sceCdGetError reset by the next read");
     check(sectors_match(BUF, DATA_LSN, 1), "lsn 20 read", g_iop_ram[BUF], pattern(DATA_LSN, 0));
 }

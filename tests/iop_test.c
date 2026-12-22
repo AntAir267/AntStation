@@ -204,6 +204,32 @@ static void test_kernel(void) {
         if (!strcmp(x->lib, "foolib") && x->index == 7 && x->calls == 1 && !strcmp(x->module, "TEST")) found = 1;
     }
     check(found, "foolib #7 listed as missing, called once", (u64)iop_missing_count(), 1);
+
+    /* start threads give back their stack and slot: far more loads than there are slots (128) */
+    int ids[130];
+    iop_core_run_until(iop_now() + 4096);
+    const int threads0 = iop_thread_ids(ids, 130);
+    for (int i = 0; i < 40; i++) iop_core_load("host:TEST.IRX", elf, sizeof elf, "", 0);
+    iop_core_run_until(iop_now() + 4096);
+    EQ(iop_thread_ids(ids, 130), threads0, "40 more module starts leave no thread behind");
+
+    /* libraries: {magic, 0, u16 version, u16, name[8]}; the same or an older one is refused, a newer one takes over */
+    static const u32 at[3] = { 0x1E200, 0x1E240, 0x1E280 }, ver[3] = { 0x0102, 0x0101, 0x0103 };
+    for (int i = 0; i < 3; i++) { iop_set_ram32(at[i] + 8, ver[i]); memcpy(g_iop_ram + at[i] + 12, "twolib\0", 8); }
+    EQ(iop_register_library("twolib", at[0]), 1, "a library registers");
+    EQ(iop_register_library("twolib", at[0]), 0, "the same version again is refused");
+    EQ(iop_register_library("twolib", at[1]), 0, "an older one is refused");
+    EQ(iop_register_library("twolib", at[2]), 1, "a newer one takes over");
+    iop_release_library("twolib", at[0]);
+    EQ(iop_register_library("twolib", at[1]), 0, "releasing the replaced table changes nothing");
+    iop_release_library("twolib", at[2]);
+    EQ(iop_register_library("twolib", at[1]), 1, "released, an older one may register");
+
+    /* the EE resets the IOP: nothing of the game stays, and a module loads again as the first */
+    iop_core_reboot();
+    EQ(iop_module_count(), 0, "a reset forgets the modules");
+    EQ(iop_register_library("twolib", at[1]), 1, "and the libraries");
+    EQ(iop_core_load("host:TEST.IRX", elf, sizeof elf, "", 0), 1, "a module loads after a reset");
     (void)hle_hits;
 }
 
@@ -233,6 +259,8 @@ static void ref_decode(const u16 *block, s32 *s1, s32 *s2, s32 *out) {
     }
 }
 
+static int sink_min;
+static void sink(const s16 *s, u32 frames) { for (u32 i = 0; i < frames * 2; i++) if (s[i] < sink_min) sink_min = s[i]; }
 static void test_spu2(void) {
     /* two blocks at word 0x8000: block 0 filter 0 shift 12 (nibbles as they are) with the loop-start flag;
        block 1 filter 1 shift 0, end + repeat back to block 0 */
@@ -267,19 +295,26 @@ static void test_spu2(void) {
     s32 want[56], s1 = 0, s2 = 0;
     ref_decode(blk, &s1, &s2, want);
     ref_decode(blk + 8, &s1, &s2, want + 28);
+    /* at pitch 1.0 the chip's Gaussian filter weighs the last four samples 12C7h, 59B3h, 1307h and -1 (oldest first), each >> 15 */
+    s32 heard[56];
+    for (int n = 0; n < 56; n++) {
+#define W(k) (n >= (k) ? want[n - (k)] : 0)
+        heard[n] = (0x12C7 * W(3) >> 15) + (0x59B3 * W(2) >> 15) + (0x1307 * W(1) >> 15) + (-1 * W(0) >> 15);
+#undef W
+    }
     const u16 *ram = spu2_ram();
     int best = -1;
     for (u32 p = 0; p < 16; p++) {
         int ok = 1;
-        for (int n = 0; n < 32 && ok; n++) ok = (s16)ram[0x400 + p * 32 + (u32)n] == (s16)((want[n] * 0x7FFF) >> 15);
+        for (int n = 0; n < 32 && ok; n++) ok = (s16)ram[0x400 + p * 32 + (u32)n] == (s16)((heard[n] * 0x7FFF) >> 15);
         if (ok) best = (int)p;
     }
-    check(best >= 0, "ADPCM: 32 decoded samples (filter 0 shift 12, then filter 1 shift 0) match the psx-spx formula", (u64)best, 1);
+    check(best >= 0, "ADPCM: 32 decoded samples (filter 0 shift 12, then filter 1 shift 0) match the psx-spx formulas (decode, then the filter)", (u64)best, 1);
     if (best < 0) {
         printf("  ring:");
         for (int n = 0; n < 8; n++) printf(" %d", (s16)ram[0x400 + (u32)n]);
         printf("\n  want:");
-        for (int n = 0; n < 8; n++) printf(" %d", (want[n] * 0x7FFF) >> 15);
+        for (int n = 0; n < 8; n++) printf(" %d", (heard[n] * 0x7FFF) >> 15);
         printf("\n");
     }
     EQ(rreg(v + 0xA), 0x7FFF, "envelope held at full in sustain (rate 0x7f)");
@@ -324,6 +359,32 @@ static void test_spu2(void) {
     check((rreg(0x340) >> 3) & 1, "ENDX set after the end block", rreg(0x340), 8);
     EQ(rreg(v3 + 0xA), 0, "a voice past its end block without repeat is silent");
 
+    /* the stopped voice reads on at its pitch (NAX moves), and stands still at pitch 0 */
+    const u32 nax = rreg(va3 + 8) << 16 | rreg(va3 + 10);
+    run_batches(2);
+    check((rreg(va3 + 8) << 16 | rreg(va3 + 10)) != nax, "NAX moves on after the envelope stopped", nax, 0);
+    EQ(rreg(v3 + 0xA), 0, "and the voice stays silent");
+    reg(v3 + 0x4, 0);
+    const u32 nax0 = rreg(va3 + 8) << 16 | rreg(va3 + 10);
+    run_batches(4);
+    EQ(rreg(va3 + 8) << 16 | rreg(va3 + 10), nax0, "a stopped voice at pitch 0 stands still");
+
+    /* a mix past 16 bits: 3 voices of a near-full-scale constant sample (about 83,000 together, whose product with the master volume
+       lands in the negative half of 32 bits when it isn't saturated first) must sit at full scale, never wrap */
+    u16 loud[8] = { 0x0700, 0x7777, 0x7777, 0x7777, 0x7777, 0x7777, 0x7777, 0x7777 };
+    upload(0x9100, loud, 8);
+    for (u32 i = 0; i < 3; i++) {
+        const u32 b = i << 4, a = 0x1C0 + i * 12;
+        reg(b, 0x3FFF); reg(b + 2, 0x3FFF); reg(b + 4, 0x1000); reg(b + 6, 0x00FF); reg(b + 8, 0x1FC0); reg(a, 0); reg(a + 2, 0x9100);
+    }
+    run_batches(1);
+    reg(0x1A0, 7);
+    for (u32 i = 0; i < 3; i++) reg((i << 4) + 0xA, 0x7FFF);
+    sink_min = 32767; g_spu2_sink = sink; run_batches(1); sink_min = 32767; run_batches(3); g_spu2_sink = NULL;
+    check(sink_min > 30000, "3 loud voices stay at full scale (no wrap)", (u64)(s64)sink_min, 30000);
+    reg(0x1A4, 7);
+    for (u32 i = 0; i < 3; i++) reg((i << 4) + 4, 0);
+
     /* block DMA on channel 4 into sound memory, then read back through the data port's address */
     for (u32 i = 0; i < 64; i++) g_iop_ram[0x40000 + i] = (u8)(i * 3 + 1);
     reg(0x1A8, 0x0000); reg(0x1AA, 0xA000);
@@ -334,6 +395,20 @@ static void test_spu2(void) {
     check(!memcmp(spu2_ram() + 0xA000, g_iop_ram + 0x40000, 64), "DMA ch4 to sound memory at TSA", 0, 0);
     EQ(iop_read32(0x1F8010C8u) & 0x01000000u, 0, "DMA ch4 finished");
     EQ((rreg(0x1A8) << 16 | rreg(0x1AA)), 0xA000 + 32, "TSA moved on by the transfer");
+
+    /* core 0's input by auto DMA: the left half then the right half, and interleaved in S/PDIF bypass */
+    for (int bypass = 0; bypass < 2; bypass++) {
+        for (u32 i = 0; i < 512; i++) { const u16 v = (u16)(0x1000 * (bypass + 1) + i); memcpy(g_iop_ram + 0x40000 + i * 2, &v, 2); }
+        reg(0x7C0, bypass ? 0x100 : 0);
+        reg(0x1B0, 0); reg(0x1B0, 1);
+        spu2_dma(0, 0x40000, 256, 1, -1);
+        const u16 *in = (const u16 *)spu2_ram() + 0x2000, first = (u16)(0x1000 * (bypass + 1));
+        int at = -1;
+        for (int i = 0; i < 512; i++) if (in[i] == first) at = i;
+        check(at >= 0 && in[0x200 + at] == first + (bypass ? 1 : 256), bypass ? "S/PDIF bypass input is interleaved" : "auto DMA input is two halves", at < 0 ? 0 : in[0x200 + at], first + (bypass ? 1 : 256));
+        reg(0x1B0, 0);
+    }
+    reg(0x7C0, 0);
 }
 
 /* PS2_SPU2_WAV (set by `make -f tests/iop.mk check`): the recorder through AntTools ant_wav makes a 48 kHz

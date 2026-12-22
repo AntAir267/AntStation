@@ -11,6 +11,7 @@
    (-32768..32767), "l<n>"/"r<n>" the triggers (0..32767). Headless runs with it take only these. */
 #include "pads.h"
 #include <SDL3/SDL.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -150,9 +151,22 @@ void pads_set_players(int n) {
 }
 
 static int axis(SDL_Gamepad *g, SDL_GamepadAxis a) { return SDL_GetGamepadAxis(g, a); }
-static uint8_t to_u8(int v) {
-    /* dead zone: a resting stick must read as centre (a held one still reaches 0 and 255) */
-    if (v > -7000 && v < 7000) return 128;
+/* A pad's stick moves in a round gate: pushed fully on a diagonal it reads about 0.71 on each axis, where a console pad reads close to
+   the corner. So the push is stretched from the circle to the square: the same direction, the longer axis taking the length of the
+   whole push. A push along one axis is unchanged (ps2-native-recomp bd0efb5, NOTICE). PADS_ROUND=1 leaves it out. */
+void pads_square(int *x, int *y) {
+    const double ax = abs(*x), ay = abs(*y), m = ax > ay ? ax : ay;
+    if (m == 0) return;
+    double len = sqrt(ax * ax + ay * ay);
+    if (len > 32768.0) len = 32768.0;
+    if (len <= m) return;
+    const double vx = *x * len / m, vy = *y * len / m;
+    *x = vx > 32767 ? 32767 : (int)lround(vx);
+    *y = vy > 32767 ? 32767 : (int)lround(vy);
+}
+static uint8_t to_u8(int raw, int v) {
+    /* dead zone, on the stick's own reading: a resting stick must read as centre (a held one still reaches 0 and 255) */
+    if (raw > -7000 && raw < 7000) return 128;
     int r = (v + 32768) >> 8;
     return (uint8_t)(r < 0 ? 0 : r > 255 ? 255 : r);
 }
@@ -179,7 +193,11 @@ int pads_read(int port, uint16_t *buttons, uint8_t sticks[4], uint8_t pressure[1
     if (lt > 8000) b |= 1u << 8;      /* triggers are L2 / R2 */
     if (rt > 8000) b |= 1u << 9;
     *buttons = b;
-    for (int k = 0; k < 4; k++) sticks[k] = to_u8(st[k]);
+    static int round_gate = -1;
+    if (round_gate < 0) round_gate = getenv("PADS_ROUND") != NULL;
+    int sq[4] = { st[0], st[1], st[2], st[3] };
+    if (!round_gate) { pads_square(&sq[0], &sq[1]); pads_square(&sq[2], &sq[3]); }
+    for (int k = 0; k < 4; k++) sticks[k] = to_u8(st[k], sq[k]);
     /* pressure: the DualShock 2 reads how hard each button is pressed; a pad here has none but the
        triggers, so a pressed button reads full and L2/R2 follow the trigger */
     static const int pbit[12] = { 5, 7, 4, 6, 12, 13, 14, 15, 10, 11, 8, 9 };

@@ -96,8 +96,9 @@ static void spu_checks(void) {
     for (int t = 0; t < 40; t++) spu_event();
     u32 peak; double rms;
     spu_levels(&peak, &rms);
-    /* 4096 x envelope 0x7fff/0x8000 x volume 0x7ffe/0x8000 x main 0x7ffe/0x8000: about 4093 */
-    CHECK(peak >= 4080 && peak <= 4096, "SPU voice output peak %u (want about 4093)", peak);
+    /* a steady 4096 through the Gaussian filter: 12C7h + 59B3h + 1307h - 1, each product >> 15: 600 + 2870 + 608 - 1 = 4077; then
+       envelope 0x7fff, volume and main 0x7ffe, each / 0x8000 rounded down: 4074 (other phases of the filter a few apart) */
+    CHECK(peak >= 4064 && peak <= 4084, "SPU voice output peak %u (want about 4074)", peak);
     CHECK(rd16(0x1f801d9c) & 1, "ENDX bit 0 after the voice passed its end flag");
     CHECK(rd16(0x1f801c0c) >= 0x7ff0, "ADSR volume at the top: %04x", rd16(0x1f801c0c));
     CHECK((rd16(0x1f801dae) & 0x3f) == 0, "SPUSTAT mode bits follow SPUCNT: %04x", rd16(0x1f801dae));

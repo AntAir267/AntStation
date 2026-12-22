@@ -21,6 +21,7 @@ static u32 sif_regs[8], sif_sysregs[8];
 static u32 ee_recv_buf;                        /* EE address (uncached view) of its receive buffer */
 static u32 iop_alloc_ptr = 0x00080000;         /* bump allocator for server buffers */
 
+void iop_alloc_reset(void) { iop_alloc_ptr = 0x00080000; }
 u32 iop_alloc(u32 size) {
     u32 a = iop_alloc_ptr;
     iop_alloc_ptr = (iop_alloc_ptr + size + 63) & ~63u;
@@ -194,6 +195,7 @@ static void do_call(const u8 *pkt) {
 }
 
 /* --------------------------------------------------------------------------- commands */
+static u64 boot_end;                            /* the clock when the IOP is up again after a reset */
 static void command(const u8 *pkt) {
     u32 cid, opt;
     memcpy(&cid, pkt + 8, 4); memcpy(&opt, pkt + 12, 4);
@@ -207,7 +209,7 @@ static void command(const u8 *pkt) {
         else { u32 b[2] = { 0, 1 }; reply(0x80000001, b, 8); TRACE("SIF init RPC"); }
         break;
     }
-    case 0x80000003: LOG("SIF IOP reset (opt %u): %s", opt, (const char *)pkt + 0x18); n_servers = 0; break;
+    case 0x80000003: LOG("SIF IOP reset (opt %u): %s", opt, (const char *)pkt + 0x18); n_servers = 0; n_rsid = n_rcid = 0; boot_end = k_now_us() + 2000; iop_core_reboot(); break;
     case 0x80000009: do_bind(pkt); break;
     case 0x8000000a: do_call(pkt); break;
     default:
@@ -242,6 +244,8 @@ void sif_set_reg(u32 reg, u32 v) {
 u32 sif_get_reg(u32 reg) {
     if (reg & 0x80000000u) return sif_sysregs[reg & 7];
     if (reg == 2) return IOP_CMDBUF;            /* SUBADDR: the IOP's command buffer */
-    if (reg == 4) return 0x70000;               /* SMFLAG: SIF init, CMD init, boot end */
+    /* SMFLAG: SIF init, CMD init, boot end; all down for the 2 ms the IOP takes to boot after a reset, since a library may wait to
+       see them go (ps2-native-recomp 3187796, NOTICE) */
+    if (reg == 4) return k_now_us() < boot_end ? 0 : 0x70000;
     return sif_regs[reg & 7];
 }

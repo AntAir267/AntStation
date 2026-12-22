@@ -49,6 +49,8 @@ runtime/
   main.c          loads the ELF, starts the kernel
 third_party/sdl3  SDL3 build (from the MCLR port; not in git)
 tests/insn_main.c harness for insntest.py
+tests/all.sh       every unit check below, side by side (bash tests/all.sh)
+tests/dma_vu0_test.c, vu.mk  DMA chains and the MFIFO, VU0 macro instructions, sceSifLoadElf (make -f tests/vu.mk check)
 tests/pads_test.c  controller checks (make -f tests/pads.mk check): late plug-in, unplug, silent pads, split
 tests/gs_test.c   software GS checks (105: swizzles, transfers, primitives, CLUT, display)
 tests/vu_vif_test.c VU/VIF regression checks (cases from ps2-native-recomp, MIT; see NOTICE)

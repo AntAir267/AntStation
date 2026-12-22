@@ -146,7 +146,10 @@ int iop_create_thread(u32 entry, u32 stack_size, int priority, u32 gp, u32 attr,
 
 int iop_delete_thread(int id) {
     IopThread *t = iop_thread(id);
-    if (!t || id == 0 || t->status != IOP_DORMANT || id == g_current) return 0;
+    if (!t || id == 0 || t->status != IOP_DORMANT) return 0;
+    /* it ended but the switch away from it is still to come (the delete job runs first): leave it now. Until 2026-12-22 this was
+       refused and never tried again, so every ExitDeleteThread kept its slot and stack */
+    if (id == g_current) { g_current = 0; g_suspended = 0; g_iop_switch = 1; }
     if (t->stack) iop_mem_free(t->stack);
     t->status = 0;
     return 1;
@@ -203,6 +206,7 @@ void iop_thread_exit(IopCpu *c) {
         const int m = t->start_module;
         t->start_module = 0;
         iop_module_started(m, c->r[2], t->start_argv);
+        iop_schedule(iop_now() + 1, (IopJob){ IOP_JOB_DELETE_THREAD, (u32)t->id, 0, 0, 0 });   /* its stack and slot */
     }
     g_iop_switch = 1;
 }
@@ -252,6 +256,7 @@ typedef struct UsedBlock { u32 addr, size; } UsedBlock;
 static UsedBlock used[1024];
 static int n_used;
 
+void iop_mem_reset(void) { n_freed = n_used = 0; }
 u32 iop_mem_alloc(u32 size, int mode, u32 at) {
     size = (size + 0xFFu) & ~0xFFu;
     if (!size) size = 0x100u;

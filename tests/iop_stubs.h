@@ -8,6 +8,7 @@
 
 u8 g_iop_ram[0x200000];
 static u32 stub_alloc_ptr = 0x00080000;
+void iop_alloc_reset(void) { stub_alloc_ptr = 0x00080000; }
 u32 iop_alloc(u32 size) {
     u32 a = stub_alloc_ptr;
     stub_alloc_ptr = (stub_alloc_ptr + size + 63) & ~63u;

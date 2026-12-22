@@ -203,12 +203,13 @@ static void line(int x0, int y0, u32 c0, int x1, int y1, u32 c1, int g, int semi
 /* polyline words after the command: [colour] vertex, ..., ended by a 0x5xxx5xxx word */
 static void polyline_word(u32 w) {
     const int g = (pl_cmd >> 28) & 1;
-    if ((w & 0xf000f000u) == 0x50005000u && pl_have) { poly_line = 0; n_cmd[2]++; n_frames_cmd++; return; }
+    /* only the first word of a vertex can end the line (its colour when shaded), and only once two vertices are in */
+    if ((w & 0xf000f000u) == 0x50005000u && pl_have >= 2 && pl_need_color == g) { poly_line = 0; n_cmd[2]++; n_frames_cmd++; return; }
     if (g && pl_need_color) { pl_next_c = w & 0xffffff; pl_need_color = 0; return; }
     const int x = gpu_sx11(w) + gpu_env.off_x, y = gpu_sx11(w >> 16) + gpu_env.off_y;
     const u32 c = g ? pl_next_c : pl_cmd & 0xffffff;
     if (pl_have) line(pl_x, pl_y, pl_c, x, y, c, g, (pl_cmd >> 25) & 1);
-    pl_x = x; pl_y = y; pl_c = c; pl_have = 1;
+    pl_x = x; pl_y = y; pl_c = c; if (pl_have < 2) pl_have++;
     pl_need_color = g;
 }
 
@@ -300,7 +301,8 @@ static int dot_div(void) {
 }
 
 /* CPU cycles per dot: the dot clock is 53.693175 MHz / {10, 8, 5, 4, 7} for widths 256/320/512/640/368 */
-double gpu_cycles_per_dot(void) { return PS1_CPU_HZ / (53693175.0 / dot_div()); }
+int gpu_pal(void) { return (disp_mode >> 3) & 1; }
+double gpu_cycles_per_dot(void) { return PS1_CPU_HZ / ((gpu_pal() ? 53203425.0 : 53693175.0) / dot_div()); }
 
 /* the picture: width from the horizontal range in dots ((x2 - x1) / divider + 2, rounded down to 4 as psx-spx),
    height from the vertical range (doubled in 480-line interlace) */

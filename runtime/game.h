@@ -43,3 +43,4 @@ void sif_route_cmd(u32 cid);
 int iop_core_load(const char *path, const u8 *irx, u32 size, const char *args, u32 argsize);   /* id >= 0, or -1: C path */
 void iop_core_cmd(const u8 *pkt, u32 size);   /* an EE->IOP command packet for a routed cid / sid */
 void iop_core_run(void);                      /* let the IOP catch up; cheap when idle */
+void iop_core_reboot(void);                 /* the EE reset the IOP: modules, threads, libraries and blocks are gone */

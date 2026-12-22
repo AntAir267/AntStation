@@ -57,7 +57,7 @@ typedef struct Voice {
     int lsax_written, key_on, end;
     int phase;
     Envelope env;
-    s16 buffer[56];
+    s16 hist[3], buffer[56];                    /* hist: the three samples before buffer[0] */
     s32 s1, s2;
     u32 position;
     int block_end[2];
@@ -122,6 +122,50 @@ static void sdl_out(const s16 *s, u32 frames) {
 #endif
 
 /* ------------------------------------------------------------------------------- the chip */
+/* the interpolation table in the chip (psx-spx "4-Point Gaussian Interpolation"; the SPU2 has the PS1's), as RecompOne's Spu.cs
+   lists it (MIT, see NOTICE) */
+static const s16 gauss[512] = {
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 3, 3,
+    3, 4, 4, 5, 5, 6, 7, 7, 8, 9, 9, 10, 11, 12, 13, 14,
+    15, 16, 17, 18, 19, 21, 22, 24, 25, 27, 28, 30, 32, 33, 35, 37,
+    39, 41, 44, 46, 48, 51, 53, 56, 58, 61, 64, 67, 70, 73, 77, 80,
+    84, 87, 91, 95, 99, 103, 107, 111, 116, 120, 125, 130, 135, 140, 145, 150,
+    156, 161, 167, 173, 179, 186, 192, 199, 205, 212, 219, 227, 234, 242, 250, 257,
+    266, 274, 283, 291, 300, 309, 319, 328, 338, 348, 358, 369, 379, 390, 401, 412,
+    424, 436, 448, 460, 473, 485, 498, 512, 525, 539, 553, 567, 582, 597, 612, 627,
+    643, 659, 675, 692, 708, 726, 743, 761, 779, 797, 816, 835, 854, 874, 894, 914,
+    935, 956, 977, 999, 1020, 1043, 1066, 1089, 1112, 1136, 1160, 1184, 1209, 1234, 1260, 1286,
+    1312, 1339, 1366, 1394, 1422, 1450, 1479, 1508, 1537, 1567, 1598, 1628, 1660, 1691, 1723, 1756,
+    1789, 1822, 1856, 1890, 1924, 1959, 1995, 2031, 2067, 2104, 2141, 2179, 2217, 2256, 2295, 2334,
+    2374, 2415, 2456, 2497, 2539, 2582, 2624, 2668, 2712, 2756, 2801, 2846, 2892, 2938, 2985, 3032,
+    3079, 3128, 3176, 3225, 3275, 3325, 3376, 3427, 3479, 3531, 3584, 3637, 3691, 3745, 3799, 3855,
+    3910, 3967, 4023, 4081, 4138, 4197, 4255, 4315, 4374, 4435, 4495, 4557, 4619, 4681, 4744, 4807,
+    4871, 4935, 5000, 5065, 5131, 5197, 5264, 5332, 5399, 5468, 5536, 5606, 5676, 5746, 5817, 5888,
+    5959, 6032, 6104, 6177, 6251, 6325, 6400, 6475, 6550, 6626, 6702, 6779, 6856, 6934, 7012, 7091,
+    7170, 7249, 7329, 7409, 7490, 7571, 7653, 7735, 7817, 7900, 7983, 8066, 8150, 8234, 8319, 8404,
+    8489, 8575, 8661, 8748, 8834, 8922, 9009, 9097, 9185, 9273, 9362, 9451, 9541, 9630, 9720, 9811,
+    9901, 9992, 10083, 10174, 10266, 10358, 10450, 10542, 10635, 10727, 10820, 10913, 11007, 11100, 11194, 11288,
+    11382, 11476, 11571, 11665, 11760, 11855, 11950, 12045, 12140, 12236, 12331, 12427, 12522, 12618, 12714, 12809,
+    12905, 13001, 13097, 13193, 13289, 13385, 13481, 13577, 13673, 13769, 13865, 13961, 14056, 14152, 14248, 14343,
+    14439, 14534, 14630, 14725, 14820, 14915, 15010, 15104, 15199, 15293, 15387, 15481, 15575, 15669, 15762, 15855,
+    15948, 16041, 16133, 16226, 16317, 16409, 16500, 16592, 16682, 16773, 16863, 16953, 17042, 17131, 17220, 17308,
+    17396, 17484, 17571, 17658, 17744, 17830, 17916, 18001, 18086, 18170, 18254, 18337, 18420, 18502, 18584, 18665,
+    18746, 18826, 18905, 18985, 19063, 19141, 19219, 19295, 19372, 19447, 19522, 19597, 19671, 19744, 19816, 19888,
+    19959, 20030, 20100, 20169, 20238, 20306, 20373, 20439, 20505, 20570, 20634, 20698, 20760, 20822, 20884, 20944,
+    21004, 21063, 21121, 21178, 21235, 21290, 21345, 21399, 21452, 21505, 21556, 21607, 21657, 21706, 21754, 21801,
+    21848, 21893, 21938, 21982, 22025, 22066, 22107, 22148, 22187, 22225, 22262, 22299, 22334, 22369, 22402, 22435,
+    22467, 22498, 22527, 22556, 22584, 22611, 22637, 22662, 22686, 22709, 22731, 22752, 22772, 22791, 22809, 22826,
+    22842, 22857, 22872, 22885, 22897, 22908, 22918, 22927, 22935, 22942, 22948, 22953, 22957, 22960, 22962, 22963,
+};
+/* the voice's sample at position: the current sample and the three before it, weighted by the fraction's top 8 bits */
+static s32 interpolate(const Voice *v, u32 position) {
+    const u32 i = position >> 12, f = (position >> 4) & 0xFFu;
+    const s32 s0 = v->buffer[i], s1 = i > 0 ? v->buffer[i - 1] : v->hist[2], s2 = i > 1 ? v->buffer[i - 2] : v->hist[1 + i],
+              s3 = i > 2 ? v->buffer[i - 3] : v->hist[i];
+    return (gauss[0xFF - f] * s3 >> 15) + (gauss[0x1FF - f] * s2 >> 15) + (gauss[0x100 + f] * s1 >> 15) + (gauss[f] * s0 >> 15);
+}
+
 static void check_irq(u32 address, u32 words) {
     for (int i = 0; i < 2; i++) {
         Core *k = &cores[i];
@@ -161,6 +205,7 @@ static void key_on(Voice *v) {
     v->next = v->ssa;
     v->s1 = v->s2 = 0;
     v->position = 0;
+    memset(v->hist, 0, sizeof v->hist);
     v->phase = P_ATTACK;
     v->env = (Envelope){ 0, 0 };
     decode_block(v, v->buffer);
@@ -247,16 +292,18 @@ static void render_voice(Voice *v, unsigned voice, const Routing *route, s32 (*d
     const s32 fixed_l = (s16)(v->voll << 1), fixed_r = (s16)(v->volr << 1);
     u32 position = v->position;
     for (unsigned n = 0; n < BATCH; ++n) {
-        if (v->phase == P_OFF) break;
-        const u32 index = position >> 12, frac = position & 0xFFFu;
-        const s32 sample = noise ? noise[n] : (v->buffer[index] * (s32)(0x1000 - frac) + v->buffer[index + 1] * (s32)frac) >> 12;
+        /* a stopped voice is silent but reads on at its pitch: NAX, ENDX and IRQA go on (ps2-native-recomp 886ee56, NOTICE) */
+        const int stopped = v->phase == P_OFF;
+        if (stopped && !step) break;
+        const s32 sample = stopped ? 0 : noise ? noise[n] : interpolate(v, position);
         position += step;
         while ((position >> 12) >= 28) {
             position -= 28u << 12;
+            memcpy(v->hist, v->buffer + 25, sizeof v->hist);
             memmove(v->buffer, v->buffer + 28, 28 * sizeof(s16));
             if (v->block_end[0]) {
                 v->end = 1;
-                if (!((ram[v->block[0] & RAM_MASK] >> 8) & 2u)) { v->phase = P_RELEASE; v->env.level = 0; }
+                if (!stopped && !((ram[v->block[0] & RAM_MASK] >> 8) & 2u)) { v->phase = P_RELEASE; v->env.level = 0; }
             }
             v->block[0] = v->block[1];
             v->block_end[0] = v->block_end[1];
@@ -264,6 +311,7 @@ static void render_voice(Voice *v, unsigned voice, const Routing *route, s32 (*d
             check_irq(v->block[0], 8);
             decode_block(v, v->buffer + 28);
         }
+        if (stopped) continue;
         update_envelope(v);
         const s32 out = sample * v->env.level >> 15;
         if (raw) raw[n] = clamp16(out);
@@ -287,8 +335,9 @@ static void feed_input(int core) {
         for (u32 i = 0; i < chunk; ++i) src[i] = *iop_ram_ptr(t->madr + i);
         for (u32 i = 0; i < frames; ++i) {
             s16 l, r;
-            memcpy(&l, src + i * 2, 2);
-            memcpy(&r, src + chunk / 2 + i * 2, 2);
+            if (core == 0 && spdif_out == 0x100u) { memcpy(&l, src + i * 4, 2); memcpy(&r, src + i * 4 + 2, 2); }   /* S/PDIF bypass:
+                                                       interleaved stereo, not two halves (Play! 8ecdab9, NOTICE) */
+            else { memcpy(&l, src + i * 2, 2); memcpy(&r, src + chunk / 2 + i * 2, 2); }
             const u32 slot = (k->input_read + k->input_count + i) % INPUT_FRAMES;
             k->input[slot][0] = l;
             k->input[slot][1] = r;
@@ -369,7 +418,9 @@ static void run_reverb(Core *k, u64 step_base, s32 (*in)[2], s32 (*out)[2], s32 
     const u16 *vol = &k->regs[0x3E4 >> 1];
     for (unsigned t = 0; t < BATCH / 2; ++t) {
         const RevCtx x = { start, size, (step_base + t) % size };
-        const s32 in_l = mul15((in[t * 2][0] + in[t * 2 + 1][0]) / 2, vol[V_IN_L]), in_r = mul15((in[t * 2][1] + in[t * 2 + 1][1]) / 2, vol[V_IN_R]);
+        /* the reverb's input saturates too, for the same reason */
+        const s32 in_l = mul15((clamp16(in[t * 2][0]) + clamp16(in[t * 2 + 1][0])) / 2, vol[V_IN_L]),
+                  in_r = mul15((clamp16(in[t * 2][1]) + clamp16(in[t * 2 + 1][1])) / 2, vol[V_IN_R]);
         reflect(&x, vol, in_l, address[R_SAME_L_SRC], address[R_SAME_L_DST]);
         reflect(&x, vol, in_r, address[R_SAME_R_SRC], address[R_SAME_R_DST]);
         reflect(&x, vol, in_l, address[R_DIFF_R_SRC], address[R_DIFF_L_DST]);
@@ -409,7 +460,7 @@ static void tick(void) {
         const u32 non = cores[c].regs[0x184 >> 1] | (u32)(cores[c].regs[0x186 >> 1] & 0xFFu) << 16;
         for (int i = 0; i < 24; ++i) {
             Voice *v = &cores[c].voices[i];
-            if (!v->key_on && v->phase == P_OFF) continue;
+            if (!v->key_on && v->phase == P_OFF && !v->pitch) continue;
             render_voice(v, (unsigned)i, &route, sum[c], wet[c], i == 1 ? rings[c][2] : i == 3 ? rings[c][3] : NULL, (non >> i) & 1u ? noise : NULL);
         }
         for (unsigned n = 0; n < BATCH; ++n) { rings[c][4][n] = clamp16(sum[c][n][0]); rings[c][5][n] = clamp16(sum[c][n][1]); }
@@ -429,7 +480,9 @@ static void tick(void) {
     for (unsigned n = 0; n < BATCH; ++n) {
         s32 mix[2] = { 0, 0 };
         for (int c = 0; c < 2; ++c) {
-            const s32 l = sum[c][n][0] * master(cores[c].mvol[0]) >> 15, r = sum[c][n][1] * master(cores[c].mvol[1]) >> 15;
+            /* a core's mix saturates to 16 bits before its master volume; without it a loud mix overflowed the product and wrapped
+               from full positive to full negative, a crackle (ps2-native-recomp b2c77cb, NOTICE) */
+            const s32 l = clamp16(sum[c][n][0]) * master(cores[c].mvol[0]) >> 15, r = clamp16(sum[c][n][1]) * master(cores[c].mvol[1]) >> 15;
             if (!c) { rings[1][0][n] = clamp16(l); rings[1][1][n] = clamp16(r); }
             mix[0] += l;
             mix[1] += r;

@@ -34,7 +34,8 @@ _Noreturn void fatal(const char *fmt, ...) {
 }
 static int g_irqs;
 void k_irq_raise(int cause) { (void)cause; g_irqs++; }
-void gif_path1(const u8 *vu1_mem, u32 qw_addr) { (void)vu1_mem; (void)qw_addr; }
+static int g_kicks; static u32 g_kick_at, g_kick_word;    /* the last XGKICK: its address and the first word there */
+void gif_path1(const u8 *vu1_mem, u32 qw_addr) { g_kicks++; g_kick_at = qw_addr; memcpy(&g_kick_word, vu1_mem + (qw_addr & 0x3ffu) * 16, 4); }
 void gif_path2(const u8 *qw, u32 qwc) { (void)qw; (void)qwc; }
 void gif_mask_path3(int on) { (void)on; }
 int giflog_on(void) { return 0; }                    /* dmac.c's PS2_GIFLOG switch, not linked here */
@@ -258,6 +259,29 @@ static void vif_run(int n) {
     in_step(n, "normal CL 4 WL 4", 0x0404, 1, 8, 8, 0);
 }
 
+/* Our own: the GIF reads a kicked packet one pair later: a store in the next pair is in it, one two pairs on is not; a kick in the
+   last pair still goes */
+static void vu_test_kick(void) {
+    const u32 kick = 0x80000000u | (1u << 11) | (0x1bu << 6) | 0x3c;                                  /* XGKICK vi1 (special 6Ch) */
+    const u32 sq_a = (0x01u << 25) | (8u << 21) | (1u << 16) | (2u << 11), sq_b = (0x01u << 25) | (8u << 21) | (1u << 16) | (3u << 11);   /* SQ.x vf2 / vf3, 0(vi1) */
+    const u32 up = 0x2FFu, e = 0x400002FFu, nop = 0x8000033Cu;
+    static const u32 two = 0x40000000u, three = 0x40400000u;
+    const Pair p[3][4] = {
+        { { kick, up }, { sq_a, up }, { sq_b, e }, { nop, up } },          /* sees vf2 */
+        { { kick, up }, { nop, up }, { sq_a, e }, { nop, up } },           /* sees what was there: 0 */
+        { { sq_a, up }, { nop, up }, { nop, e }, { kick, up } },           /* the delay slot of the end */
+    };
+    static const u32 want[3] = { 0x40000000u, 0, 0x40000000u };
+    for (int k = 0; k < 3; k++) {
+        vu_load(1, p[k], 4);
+        VU *v = &g_vu[1];
+        v->vi[1] = 5; memcpy(&v->vf[2], &two, 4); memcpy(&v->vf[3], &three, 4);
+        g_kicks = 0; g_kick_word = 0xdeadu;
+        vu_run(1, 0);
+        result(g_kicks == 1 && g_kick_at == 5 && g_kick_word == want[k], "VU1 XGKICK case %d: 1 kick at 5 reading %08x, got %d at %u reading %08x", k, want[k], g_kicks, g_kick_at, g_kick_word);
+    }
+}
+
 /* Our own cases: MAX/MINI choose by the raw bits (sign and magnitude) and keep them, so small integers held in vf
    registers and all-ones patterns come out as they went in; the flags stay as they were. The oracle is the list below,
    written in order from lowest to highest: every pair of its values, both ways round, through every form; the answer is
@@ -310,6 +334,7 @@ int main(void) {
     vu_init();
     printf("== VU micro programs ==\n");
     for (int n = 1; n >= 0; n--) { vu_test1(n); vu_test2(n); vu_test3(n); vu_test4(n); vu_test_minmax(n); }
+    vu_test_kick();
     printf("== VIF write cycles ==\n");
     vu_init();
     vif_run(0);

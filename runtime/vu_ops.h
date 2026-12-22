@@ -42,7 +42,10 @@ typedef struct Run {
     /* integer registers written by the last 4 pairs' lower ops (0 = latest): register (-1 none),
        its value before, and whether the op is exempt from the branch delay */
     int h_reg[4]; u16 h_old[4]; int h_exempt[4];
+    /* XGKICK: the GIF starts reading one pair later, so a store in the next pair is still in the packet (ps2-native-recomp ae0af58, NOTICE) */
+    int kick; u32 kick_at;
 } Run;
+static inline void vu_kick(VU *v, u32 qw) { extern u64 g_vif_stats[8]; g_vif_stats[7]++; gif_path1(v->data, qw); }
 
 static inline u32 flags_at(Run *r, const u32 *h, const u32 *ts) {
     for (int k = 1; k <= 8; k++) { u64 i = (r->pair - k) & 7; if (r->pair >= (u64)k && ts[i] + 4 <= r->t) return h[i]; }
@@ -411,7 +414,7 @@ static inline __attribute__((always_inline)) int lower_body(Run *r, u32 w, u32 *
             case 0x64: if (ft) for (int e = 0; e < 4; e++) if (dest & (8 >> e)) v->vf[ft].f[e] = v->p; break;   /* MFP */
             case 0x68: SETVI(it, v->top); break;                                          /* XTOP */
             case 0x69: SETVI(it, v->itop); break;                                         /* XITOP */
-            case 0x6c: if (v->n == 1) { extern u64 g_vif_stats[8]; g_vif_stats[7]++; gif_path1(v->data, v->vi[is & 15] & 0x3ff); } break;  /* XGKICK */
+            case 0x6c: if (v->n == 1) { r->kick = 1; r->kick_at = v->vi[is & 15] & 0x3ff; } break;  /* XGKICK */
             case 0x7b: if (r->p_busy) { v->p = r->p_next; r->p_busy = 0; } break;        /* WAITP */
             default:
                 if (s >= 0x70 && s <= 0x7e) {                                            /* EFU */
@@ -535,6 +538,8 @@ static inline __attribute__((always_inline)) int vu_pair(Run *r, u32 lo, u32 hi,
     vu_retire(r, use);
     q_tick(r);
     u32 clip_before = r->cur_clip;
+    const int kick = r->kick; const u32 kick_at = r->kick_at;    /* the pair before kicked: after this one's stores */
+    r->kick = 0;
     Upper u;
     if (upf) upf(r, &u); else upper(r, hi, &u);
     u32 to = 0; int taken = 0;
@@ -551,6 +556,7 @@ static inline __attribute__((always_inline)) int vu_pair(Run *r, u32 lo, u32 hi,
         r->clip_ts[i] = r->clip_now ? r->t - 4 : (r->cur_clip == clip_before && r->pair ? r->clip_ts[pi] : r->t);
         r->clip_now = 0;
     }
+    if (kick) vu_kick(v, kick_at);
     r->pair++;
     if (*ending) { v->tpc = *npc; return 1; }
     if (hi & 0x40000000u) *ending = 1;                          /* E bit: one more pair (the delay slot) */
@@ -572,6 +578,7 @@ static inline void vu_run_begin(Run *r, VU *v) {
     for (int k = 0; k < 8; k++) { r->mac_h[k] = v->mac; r->stat_h[k] = v->status; r->clip_h[k] = v->clip; }
 }
 static inline void vu_run_end(Run *r, VU *v) {
+    if (r->kick) { r->kick = 0; vu_kick(v, r->kick_at); }      /* a kick in the last pair */
     if (r->q_busy) v->q = r->q_next;
     if (r->p_busy) v->p = r->p_next;
     v->mac = r->cur_mac; v->status = r->cur_stat; v->clip = r->cur_clip;

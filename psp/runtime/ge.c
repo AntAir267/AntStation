@@ -794,6 +794,13 @@ static void draw(u32 prim, u32 count) {
             if (sf == 6 || sf == 8) u->fixa[3] = 2;
             d.key.blend = 1; d.key.src = s; d.key.dst = dd; d.key.eq = eqs[eq];
         }
+        /* logic operation (enable 28h, operation E6h; the numbers are Vulkan's too; 3 copies: nothing to do). Vulkan does no blending
+           beside one, the GE blends first: a draw with both is said once */
+        if ((R[0x28] & 1) && (R[0xe6] & 15) != 3) {
+            static int said;
+            if (d.key.blend && !said++) LOG("GE: a logic operation (%u) with blending on: drawn without the blending", R[0xe6] & 15);
+            d.key.logic = (u8)((R[0xe6] & 15) + 1);
+        }
     }
     G.use_tex = use_tex; G.tex = tex;
     if (!game_ge_draw(&G, u, &d)) { g_state_dirty = 1; last_keep = 0; return; }

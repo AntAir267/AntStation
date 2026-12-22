@@ -24,7 +24,8 @@ static u32 gs_imr = 0xff00, crt_mode;
 void hw_set_crt(u32 interlace, u32 mode, u32 field) { crt_mode = mode; LOG("SetGsCrt(interlace=%u, mode=%#x, field=%u)", interlace, mode, field); gs_set_crt(interlace, mode, field); }
 u32 hw_gs_imr(void) { return gs_imr; }
 void hw_set_gs_imr(u32 v) { gs_imr = v; }
-void hw_init(void) {}
+static void timers_boot(void);
+void hw_init(void) { timers_boot(); }
 void hw_tick(u64 now_us) { (void)now_us; }          /* CSR VSINT/FIELD are the GS code's (gs_vsync) */
 
 /* EE timers 0-3 at 0x10000000/0800/1000/1800: COUNT +0, MODE +0x10, COMP +0x20, HOLD +0x30.
@@ -32,6 +33,35 @@ void hw_tick(u64 now_us) { (void)now_us; }          /* CSR VSINT/FIELD are the G
    HBLANK at 15734 Hz); interrupts on compare/overflow are not raised yet. */
 typedef struct Timer { u32 mode; u64 base_us; u32 base_count; } Timer;
 static Timer timers[4];
+/* The BIOS leaves timer 2 running (MODE 82h: counting, bus clock / 256); a game may read its count as a random seed without
+   setting it up (ps2-native-recomp 20977e6, NOTICE) */
+static void timers_boot(void) {
+    const u32 mode = 0x82;
+    timers[2] = (Timer){ mode, k_now_us(), 0 };
+    memcpy(ee_regs + 0x1010, &mode, 4);
+}
+/* PATH3 looks busy in GIF_STAT for the time its data takes on the bus (2 EE cycles a qword): a game may wait to see it start before
+   it goes on (ps2-native-recomp 65c95dc, NOTICE). Under a clock that stands still while a game polls, 64 reads at one time end it. */
+static u64 p3_until /* EE cycles */, p3_at; static int p3_reads;
+/* the clock in EE cycles. A busy time more than a field ahead of it means nothing: the clock went back under it (an older save state
+   was loaded) */
+static u64 p3_clock(void) {
+    const u64 now = k_now_us() * 295;
+    if (p3_until > now + 16683u * 295u) p3_until = 0;
+    return now;
+}
+void hw_path3_sent(u32 qwc) {
+    const u64 now = p3_clock();
+    p3_until = (p3_until > now ? p3_until : now) + qwc * 2u;
+    p3_reads = 0;
+}
+static u32 path3_busy(void) {
+    const u64 now = p3_clock();
+    if (now != p3_at) { p3_at = now; p3_reads = 0; }
+    if (now >= p3_until) return 0;
+    if (p3_reads++ >= 64) { p3_until = 0; return 0; }
+    return 1u << 9 | 3u << 10;                              /* OPH, APATH 3 */
+}
 static double timer_hz(u32 mode) {
     switch (mode & 3) { case 0: return 147456000.0; case 1: return 9216000.0; case 2: return 576000.0; default: return 15734.0; }
 }
@@ -85,7 +115,7 @@ static u64 rd(u32 a, int size) {
     u64 v = 0;
     int t, tr = timer_reg(phys, &t);
     if (tr == 0x00) v = timer_count(t);
-    else if (phys == 0x10003020u) { u32 gif_stat(void); v = gif_stat(); }   /* GIF_STAT: PATH3 mask and FIFO (gif.c) */
+    else if (phys == 0x10003020u) { u32 gif_stat(void); v = gif_stat(); if (!(v & 2)) v |= path3_busy(); }   /* GIF_STAT: PATH3 mask and FIFO (gif.c) */
     else if (phys == 0x1000f000u) v = k_intc_stat();
     else if (phys == 0x1000f010u) v = k_intc_mask();
     else memcpy(&v, p, size);
@@ -125,6 +155,16 @@ static void wr(u32 a, u64 v, int size) {
     int idx;
     u8 *p = reg_ptr(a, &idx);
     u32 phys = a & 0x1fffffffu;
+    if (size < 4 && phys >= 0x10008000u && phys < 0x1000f000u) {       /* a byte or halfword of a DMA register (CHCR's start bit is in
+                                                                          byte 1): the word with that part changed (ps2-native-recomp
+                                                                          ebf1697, NOTICE); D_STAT's bits act when written as 1, so
+                                                                          there only the written part */
+        const u32 sh = (phys & 3) * 8, m = ((1u << (size * 8)) - 1) << sh;
+        u32 o = 0;
+        if ((phys & ~3u) != 0x1000e010u) memcpy(&o, p - (phys & 3), 4);
+        wr(a & ~3u, (o & ~m) | (((u32)v << sh) & m), 4);
+        return;
+    }
     note(a, 1, v, size);
     if (phys == 0x1000f000u) { k_intc_ack((u32)v); return; }
     int t, tr = timer_reg(phys, &t);
