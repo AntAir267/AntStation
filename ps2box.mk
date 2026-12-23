@@ -1,6 +1,6 @@
 # ps2box build rules, included by each game's Makefile, which sets:
 #   BIN  = binary name (build/$(BIN))
-#   ELF  = path to the game's ELF (in ~/.local/share/<game>/disc)
+#   ELF  = path to the game's ELF (in ~/.local/share/<game>/disc); IMAGES, IMAGE_FILES when the program is several (below)
 # The game's own C goes in game/*.c (g_game, its IOP modules, hooks); its translator settings in
 # config/ (patches.py, extra_entries.txt). gen/ and build/ are generated.
 PS2BOX ?= $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
@@ -34,9 +34,12 @@ LIBS    ?= -lm -lpthread -lvulkan -L$(SDL3)/lib -lSDL3 -Wl,-rpath,$(SDL3)/lib $(
 all: gen/stamp
 	$(MAKE) -j$(JOBS) $(O)/$(BIN)
 
-gen/stamp: $(PS2BOX)/tools/eec.py $(PS2BOX)/tools/vuc.py $(wildcard config/*)
+# IMAGES: a program of several images, as eec.py's --image arguments ('--image elf:A.elf --image raw:B.bin@0x300000,entry=0x37acd0');
+# ELF is still the main one, for the VU programs. IMAGE_FILES: the files a change of which translates again
+EEC_INPUT = $(if $(IMAGES),$(IMAGES),$(ELF))
+gen/stamp: $(PS2BOX)/tools/eec.py $(PS2BOX)/tools/vuc.py $(PS2BOX)/tools/liberx.py $(wildcard config/*) $(IMAGE_FILES)
 	@mkdir -p $(O) gen
-	$(PY) $(PS2BOX)/tools/eec.py $(ELF) gen config > $(O)/eec.log
+	$(PY) $(PS2BOX)/tools/eec.py $(EEC_INPUT) gen config > $(O)/eec.log
 	$(PY) $(PS2BOX)/tools/vuc.py $(ELF) gen config > $(O)/vuc.log
 	touch $@
 

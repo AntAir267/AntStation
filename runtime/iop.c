@@ -59,6 +59,68 @@ static int load_ee_elf(const u8 *in, u32 *entry) {
     LOG("LOADFILE: EE program %s (%s): %s, entry %08x", path, sect, r ? "not loaded" : "loaded", r ? 0 : *entry);
     return r;
 }
+/* Request 6, a module the EE put in IOP memory (sceSifLoadModuleBuffer): {address, arglen, -[252], args[252]} -> {id, 0 = stays
+   resident} [verified: Thrill Drive 3 0x170830; numbers and layout also ps2sdk's]. Its name is its own .iopmod section's; it runs on
+   the IOP core when g_game.iop_modules names it (a prefix is enough: "atad" for "atad_driver"), else it stands in, as a module
+   loaded by path does. The same module again keeps its first id. Ids start at 100: Thrill Drive 3 takes 1 for "didn't stay". */
+typedef struct BufMod { char name[32]; int id; } BufMod;
+static BufMod buf_mods[64]; static int n_buf_mods;
+static void irx_name(const u8 *d, u32 n, char name[32]) {
+    strcpy(name, "?");
+    if (n < 52 || memcmp(d, "\177ELF", 4)) return;
+    const u32 table = rd32(d + 32), each = 40, count = (u32)(d[48] | d[49] << 8);
+    for (u32 i = 0; i < count && (u64)table + (u64)(i + 1) * each <= n; i++) {
+        const u8 *h = d + table + i * each;
+        const u32 off = rd32(h + 16), size = rd32(h + 20);
+        if (rd32(h + 4) != 0x70000080u || size < 27 || (u64)off + size > n) continue;      /* SHT_IOPMOD: 26 bytes, then the name */
+        snprintf(name, 32, "%.*s", (int)(size - 26 < 31 ? size - 26 : 31), (const char *)d + off + 26);
+        return;
+    }
+}
+static const BufMod *buf_mod(const char *name) {
+    for (int i = 0; i < n_buf_mods; i++) if (!strcmp(buf_mods[i].name, name)) return &buf_mods[i];
+    return NULL;
+}
+static int load_buffer(const u8 *in, u32 insize) {
+    if (insize < 512) { LOG("LOADFILE: a request of %u bytes for a module in memory", insize); return KE_ILLEGAL_OBJECT; }
+    const u32 at = rd32(in) & 0x1fffffu, room = 0x200000u - at;
+    const u8 *d = g_iop_ram + at;
+    if (room < 52 || memcmp(d, "\177ELF", 4)) { LOG("LOADFILE: no module at IOP %08x", rd32(in)); return KE_ILLEGAL_OBJECT; }
+    /* the request has no size: the file ends with its section table or its last section */
+    u64 size = (u64)rd32(d + 32) + (u64)(d[48] | d[49] << 8) * 40;
+    if (size <= room) for (u32 i = 0, n = (u32)(d[48] | d[49] << 8), t = rd32(d + 32); i < n; i++) {
+        const u8 *h = d + t + i * 40; const u64 end = (u64)rd32(h + 16) + rd32(h + 20);
+        if (rd32(h + 4) != 8 && end > size) size = end;
+    }
+    if (size > room) { LOG("LOADFILE: the module at IOP %08x runs past the end of memory", rd32(in)); return KE_ILLEGAL_OBJECT; }
+    char name[32]; irx_name(d, (u32)size, name);
+    const BufMod *have = strcmp(name, "?") ? buf_mod(name) : NULL;
+    if (have) { LOG("IOP: module %s: already there (%d)", name, have->id); return have->id; }
+    if (n_buf_mods == 64) { LOG("LOADFILE: too many modules"); return KE_ILLEGAL_OBJECT; }
+    const int id = 100 + n_buf_mods;
+    int core = 0;
+    for (const char *const *m = g_game.iop_modules; m && *m; m++) if (!strncasecmp(name, *m, strlen(*m))) { core = 1; break; }
+    if (core) {
+        u8 *copy = malloc(size);                    /* the core places the module in the same memory */
+        if (!copy) return KE_FILEERR;
+        memcpy(copy, d, size);
+        u32 alen = rd32(in + 4); if (alen > 252) alen = 252;
+        const int rid = iop_core_load(name, copy, (u32)size, (const char *)in + 260, alen);
+        free(copy);
+        if (rid < 0) { LOG("IOP: module %s doesn't load on the IOP core", name); return KE_ILLEGAL_OBJECT; }
+        iop_core_run();                             /* its threads get going: they register the RPC servers the EE binds next */
+        LOG("IOP: %s runs on the IOP core (module %d, %d for the game)", name, rid, id);
+    } else LOG("IOP: load module %s from memory (as module %d)", name, id);
+    BufMod *m = &buf_mods[n_buf_mods++];
+    memcpy(m->name, name, 32); m->id = id;
+    if (!core && g_game.module_loaded) g_game.module_loaded(name, id);
+    return id;
+}
+static struct { u32 buf; } fio2;         /* FILEIO's newer protocol, below */
+static struct { u32 at, size; } blocks[64];       /* the IOP heap's last blocks handed out */
+static int n_blocks;
+void rpc_iop_reset(void) { n_buf_mods = 0; fio2.buf = 0; n_blocks = 0; memset(blocks, 0, sizeof blocks); }
+
 void rpc_loadfile(u32 fno, const u8 *in, u32 insize, u8 *out, u32 *outsize, u32 ee_recv) {
     (void)ee_recv;
     if (fno == 0) {                    /* load module: { int arglen; int ?; char path[252]; char args[] } [verified: 0x111290] */
@@ -90,16 +152,35 @@ void rpc_loadfile(u32 fno, const u8 *in, u32 insize, u8 *out, u32 *outsize, u32 
     }
     /* version: each game checks its own ("2140" TXR0 [verified: 0x111000], "3000" F&F [verified: 0x454a78]) */
     if (fno == 255) { memcpy(out, g_game.loadfile_version ? g_game.loadfile_version : "3000", 4); return; }
-    if (fno == 9) { wr32(out, 2); return; }               /* search module by name: found [guess: any positive id] */
+    if (fno == 6) { wr32(out, (u32)load_buffer(in, insize)); if (*outsize >= 8) wr32(out + 4, 0); return; }
+    if (fno == 7) { LOG("IOP: module %d: stop asked, kept", (int)rd32(in)); wr32(out, rd32(in)); if (*outsize >= 8) wr32(out + 4, 1); return; }
+    if (fno == 8) { wr32(out, rd32(in)); return; }        /* unload: kept */
+    if (fno == 9) {                                       /* search by name, at +8 [verified: TD3 0x170cd0] */
+        char name[253] = { 0 };
+        if (insize > 8) memcpy(name, in + 8, insize - 8 < 252 ? insize - 8 : 252);
+        const BufMod *m = buf_mod(name);
+        /* a game that loads from memory has all its modules listed here; for others: found [guess: any positive id] */
+        wr32(out, m ? (u32)m->id : n_buf_mods ? (u32)-202 : 2u);
+        return;
+    }
     LOG("LOADFILE fn %u not handled (%u bytes in, %u out) [%08x %08x] %.64s", fno, insize, *outsize, rd32(in), rd32(in + 4), (const char *)in + 8);
 }
 
 /* ---------------------------------------------------------------------------- IOP heap */
+static void heap_note(u32 at, u32 size) { if (at) { blocks[n_blocks % 64].at = at; blocks[n_blocks++ % 64].size = size; } }
+static void heap_free(u32 at) {
+    for (int i = 0; i < 64; i++) if (at && blocks[i].at == at) { iop_free_last(at, blocks[i].size); blocks[i].at = 0; return; }
+}
 void rpc_iopheap(u32 fno, const u8 *in, u32 insize, u8 *out, u32 *outsize, u32 ee_recv) {
     (void)insize; (void)outsize; (void)ee_recv;
     switch (fno) {
-    case 1: { u32 a = iop_alloc(rd32(in)); TRACE("IOP heap alloc %u -> %08x", rd32(in), a); wr32(out, a); return; }
-    case 2: wr32(out, 0); return;
+    case 4:                                 /* {size, mode 0 low 1 high 2 at an address, address} [verified: Thrill Drive 3 0x170210]; low and high are the same here */
+        if (rd32(in + 4) > 1) { LOG("IOP heap: %u bytes at address %08x: not done", rd32(in), rd32(in + 8)); wr32(out, 0); return; }
+        /* fallthrough */
+    case 1: { u32 a = iop_alloc_try(rd32(in)); TRACE("IOP heap alloc %u -> %08x", rd32(in), a); if (!a) LOG("IOP heap: no room for %u bytes", rd32(in)); wr32(out, a); heap_note(a, rd32(in)); return; }
+    case 2: heap_free(rd32(in)); wr32(out, 0); return;
+    case 5: wr32(out, 0x200000); return;    /* all of it; 6 the largest free piece, 7 all that is free: one and the same here [guess: ps2sdk's numbers] */
+    case 6: case 7: { const u32 top = iop_alloc_try(0); wr32(out, top ? 0x200000 - top : 0); return; }
     default: LOG("IOP heap fn %u not handled [%08x %08x]", fno, rd32(in), rd32(in + 4)); wr32(out, 0);
     }
 }
@@ -124,8 +205,125 @@ static int device_name(const u8 *p) {
     return n >= 2 && n < 16 && p[n] == ':';
 }
 static void name_at(const u8 *in, u32 off, char out[256]) { memcpy(out, in + off, 255); out[255] = 0; }
+/* The newer protocol, Sony's EE library 2.2 on (sceFs) [verified: Thrill Drive 3's copy, version 3000, 0x16c550-0x1700xx disassembled;
+   reply layout and command 0x80000011 also after Play!'s Iop_FileIoHandler2200]. Call 255 gives the EE's result buffer and gets the
+   module's version, which must be the library's own. Every request starts {semaphore (negative: nobody waits), result address,
+   result size}; the call itself only answers 1 (taken). The result goes into the EE's buffer as {semaphore, function, result address,
+   result size, result ..., what the function gives back from +0x14}, then SIF command 0x80000011 makes the EE copy it and wake the caller.
+   Names are 1,024 bytes. */
+#define FIO2_NAME 1024
+static const char *fio2_name(const u8 *in, u32 insize, u32 off, char name[FIO2_NAME]) {     /* NULL: the game says it isn't there */
+    const u32 n = off < insize ? insize - off : 0, len = n < FIO2_NAME - 1 ? n : FIO2_NAME - 1;
+    memcpy(name, in + off, len); name[len] = 0;
+    return g_game.file_name ? g_game.file_name(name) : name;
+}
+static void *ee_range(u32 a, u32 n) {               /* EE memory [a, a + n) as one host block, or NULL */
+    if (!a || !n || a + n - 1 < a) return NULL;
+    u8 *p = guest_ptr(a), *e = guest_ptr(a + n - 1);
+    return p && e && (uintptr_t)e - (uintptr_t)p == n - 1 ? p : NULL;
+}
+static void fio2_dirent(const IofsDirent *d, u8 o[320]) {       /* sce_dirent: a 64-byte sce_stat, then the name */
+    memset(o, 0, 320);
+    iofs_stat_legacy(&d->st, o);
+    if (d->st.mode < 0x1000) wr32(o, d->st.mode);   /* a partition's type, not a file mode [verified: TD3 0x1804150 tests 0x100] */
+    snprintf((char *)o + 64, 256, "%s", d->name);
+}
+static void fileio2(u32 fno, const u8 *in, u32 insize) {
+    static u8 req[0x4000];
+    if (insize > sizeof req) insize = sizeof req;
+    memcpy(req, in, insize); memset(req + insize, 0, sizeof req - insize); in = req;    /* fields past a short request read 0 */
+    char a[FIO2_NAME], b[FIO2_NAME];
+    const char *p, *q;
+    u8 rep[0x20 + 0x400] = { 0 };                   /* result at +0x10, the function's own part from +0x14 */
+    u32 size = 0x20;
+    const int fd = (int)rd32(in + 12);
+    s64 r = IOFS_EINVAL;
+#define NAME(off, buf) fio2_name(in, insize, off, buf)
+    switch (fno) {
+    case 0: r = (p = NAME(20, a)) ? iofs_open(p, (int)rd32(in + 12), (int)rd32(in + 16)) : IOFS_ENOENT; LOG("FILEIO open %s mode %#x -> %d", a, rd32(in + 12), (int)r); break;
+    case 1: case 10: r = iofs_close(fd); break;
+    case 2: { const u32 n = rd32(in + 20); void *to = ee_range(rd32(in + 16), n); r = !n ? 0 : to ? iofs_read(fd, to, n) : IOFS_EINVAL;
+              TRACE("FILEIO read fd %d %u bytes -> %08x: %d", fd, n, rd32(in + 16), (int)r); break; }     /* no loose head or tail: +0x14 stays 0 */
+    case 3: { const u32 n = rd32(in + 20); const void *from = ee_range(rd32(in + 16), n); r = !n ? 0 : from ? iofs_write(fd, from, n) : IOFS_EINVAL; break; }
+    case 4: r = (s32)iofs_lseek(fd, (s32)rd32(in + 16), (int)rd32(in + 20)); break;
+    case 5: r = iofs_ioctl(fd, rd32(in + 16), req + 20); LOG("FILEIO ioctl fd %d %#x -> %d", fd, rd32(in + 16), (int)r); break;
+    case 6: r = (p = NAME(12, a)) ? iofs_remove(p) : IOFS_ENOENT; LOG("FILEIO remove %s -> %d", a, (int)r); break;
+    case 7: r = (p = NAME(16, a)) ? iofs_mkdir(p, fd) : IOFS_ENOENT; LOG("FILEIO mkdir %s -> %d", a, (int)r); break;
+    case 8: r = (p = NAME(12, a)) ? iofs_rmdir(p) : IOFS_ENOENT; LOG("FILEIO rmdir %s -> %d", a, (int)r); break;
+    case 9: r = (p = NAME(12, a)) ? iofs_dopen(p) : IOFS_ENOENT; LOG("FILEIO dopen %s -> %d", a, (int)r); break;
+    case 11: {
+        IofsDirent d;
+        r = iofs_dread(fd, &d);
+        if (r > 0) { fio2_dirent(&d, rep + 24); r = (int)strlen(d.name); }
+        memcpy(rep + 20, in + 16, 4);
+        size = 24 + 320 + 4;                        /* the EE copies 0x144 bytes */
+        break;
+    }
+    case 12: {
+        IofsStat st;
+        r = (p = NAME(16, a)) ? iofs_getstat(p, &st) : IOFS_ENOENT;
+        if (r >= 0) iofs_stat_legacy(&st, rep + 24);
+        memcpy(rep + 20, in + 12, 4);
+        size = 24 + 64;
+        LOG("FILEIO getstat %s -> %d", a, (int)r);
+        break;
+    }
+    case 13: {
+        IofsStat st = { 0 };
+        memcpy(&st.mode, in + 16, 4); memcpy(&st.attr, in + 20, 4);
+        memcpy(st.ctime, in + 28, 8); memcpy(st.atime, in + 36, 8); memcpy(st.mtime, in + 44, 8);
+        r = (p = NAME(80, a)) ? iofs_chstat(p, &st, rd32(in + 12)) : IOFS_ENOENT;
+        LOG("FILEIO chstat %s -> %d", a, (int)r);
+        break;
+    }
+    case 14: { u32 n = rd32(in + 0xc0c); if (n > 1024) n = 1024; p = NAME(12, a); q = NAME(0x40c, b);
+               r = p && q ? iofs_format(p, q, in + 0x80c, n) : IOFS_ENOENT; LOG("FILEIO format %s (%s) -> %d", a, b, (int)r); break; }
+    case 17: p = NAME(12, a); q = NAME(0x40c, b); r = p && q ? iofs_rename(p, q) : IOFS_ENOENT; LOG("FILEIO rename %s to %s -> %d", a, b, (int)r); break;
+    case 18: NAME(12, a); r = 0; LOG("FILEIO chdir %s: taken, names are whole here", a); break;
+    case 19: r = 0; break;                          /* sync: the host writes at close */
+    case 20: p = NAME(12, a); q = NAME(0x40c, b); r = p && q ? iofs_mount(p, q, (int)rd32(in + 0xc0c)) : IOFS_ENOENT; LOG("FILEIO mount %s on %s -> %d", b, a, (int)r); break;
+    case 21: r = (p = NAME(12, a)) ? iofs_umount(p) : IOFS_ENOENT; LOG("FILEIO umount %s -> %d", a, (int)r); break;
+    case 22: { s64 off; memcpy(&off, in + 16, 8); r = iofs_lseek(fd, off, (int)rd32(in + 24)); break; }
+    case 23: case 26: {                             /* devctl, ioctl2: bytes back to the EE's buffer, 1,024 at most */
+        const int dev = fno == 23;
+        const int cmd = (int)rd32(in + (dev ? 0x80c : 0x10));
+        u32 alen = rd32(in + (dev ? 0x810 : 0x41c)), blen = rd32(in + 0x418);
+        const u8 *arg = in + (dev ? 0x40c : 0x14); u32 to = rd32(in + 0x414);
+        if (dev) { to = rd32(in + 0x814); blen = rd32(in + 0x818); }
+        if (alen > 1024) alen = 1024;
+        if (blen > 1024) blen = 1024;
+        u8 back[1024] = { 0 };
+        if (dev) {
+            p = NAME(12, a);
+            /* the DVD controller's own commands (LED, AV mask): nothing here to set. TD3 asks again until it's >= 0 [verified: 0x1006d8] */
+            r = !p ? IOFS_ENOENT : !strncmp(p, "cdrom", 5) ? 0 : iofs_devctl(p, cmd, arg, alen, back, blen);
+            LOG("FILEIO devctl %s %#x -> %d", a, cmd, (int)r);
+        } else { r = iofs_ioctl2(fd, cmd, arg, alen, back, blen); LOG("FILEIO ioctl2 fd %d %#x -> %d", fd, cmd, (int)r); }
+        if (!to || r < 0) blen = 0;
+        wr32(rep + 20, to); wr32(rep + 24, blen); memcpy(rep + 28, back, blen);
+        size = 28 + blen;
+        break;
+    }
+    default: LOG("FILEIO fn %u (newer protocol, %u bytes): not handled", fno, insize);
+    }
+#undef NAME
+    memcpy(rep, in, 4); wr32(rep + 4, fno); memcpy(rep + 8, in + 4, 8);
+    if (fno == 22) memcpy(rep + 16, &r, 8); else wr32(rep + 16, (u32)r);
+    sif_ee_write(fio2.buf, rep, (size + 15) & ~15u);
+    const u32 pkt[8] = { 32, 0, 0x80000011u };
+    sif_ee_packet(pkt);
+}
+
 void rpc_fileio(u32 fno, const u8 *in, u32 insize, u8 *out, u32 *outsize, u32 ee_recv) {
-    (void)outsize; (void)ee_recv;
+    (void)ee_recv;
+    const char *version = g_game.loadfile_version ? g_game.loadfile_version : "3000";
+    if (fno == 255 && insize >= 8 && rd32(in) && atoi(version) >= 2200) {
+        fio2.buf = rd32(in);
+        memcpy(out, version, 4); if (*outsize >= 8) wr32(out + 4, 1);       /* 1: only the first of the EE's two buffers (2: both) */
+        LOG("FILEIO: the newer protocol, version %s, results at EE %08x", version, fio2.buf);
+        return;
+    }
+    if (fio2.buf) { fileio2(fno, in, insize); wr32(out, 1); return; }
     char path[256];
     int r;
     switch (fno) {

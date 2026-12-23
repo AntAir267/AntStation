@@ -228,6 +228,18 @@ static inline Q MMIz(CPU *c, int n) { Q z = {{0, 0}}; return n ? c->r[n] : z; }
 static inline u8 sat_u8(int x) { return x > 255 ? 255 : x < 0 ? 0 : (u8)x; }
 static inline s16 sat_s16(int x) { return x > 32767 ? 32767 : x < -32768 ? -32768 : (s16)x; }
 
+/* plzcw: for each of rs's two low words, how many bits below the sign bit equal it; rd's upper half stays (from Thrill Drive 3's port) */
+static inline void MMI_PLZCW(CPU *c, int rd, int rs, int rt) {
+    (void)rt;
+    const u64 v = rs ? c->r[rs].d[0] : 0;
+    u64 out = 0;
+    for (int k = 0; k < 2; k++) {
+        u32 w = (u32)(v >> (32 * k));
+        if (w >> 31) w = ~w;
+        out |= (u64)((w ? (u32)__builtin_clz(w) : 32u) - 1) << (32 * k);
+    }
+    if (rd) c->r[rd].d[0] = out;
+}
 static inline void MMI_PADDUB(CPU *c, int rd, int rs, int rt) { MMI_BEGIN for (int i = 0; i < 16; i++) d.b[i] = sat_u8(s.b[i] + t.b[i]); MMI_END }
 static inline void MMI_PADDH(CPU *c, int rd, int rs, int rt) { MMI_BEGIN for (int i = 0; i < 8; i++) d.h[i] = s.h[i] + t.h[i]; MMI_END }
 static inline void MMI_PADDW(CPU *c, int rd, int rs, int rt) { MMI_BEGIN for (int i = 0; i < 4; i++) d.w[i] = s.w[i] + t.w[i]; MMI_END }

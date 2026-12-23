@@ -14,6 +14,12 @@ commit 8250e21, v0.1.16), MIT licence, "Copyright (c) 2026 PipeKnight", "Copyrig
                           (its racing-triggers and pad-shoulders patches), written anew in C;
                           tests/pads_test.c's pedal cases follow its pad test.
 
+After Play! (https://github.com/jpd002/Play-, commit 1f27232), BSD-2-Clause, "Copyright (c) 2006-2026,
+Jean-Philip Desjardins"; licence text in LICENSES/LICENSE.play:
+    runtime/hw.c          when the EE timers raise their interrupts (its Source/ee/Timer.cpp), written anew in C.
+    runtime/iop.c         the newer FILEIO protocol's reply layout (its Source/iop/Iop_FileIoHandler2200), written anew
+                          and checked against a game's own library.
+
 Taken from ps2-native-recomp (https://github.com/exoteric33/ps2-native-recomp, commit 9b0eef1),
 MIT licence, "Copyright (c) 2026 Samir Nuri" and "Copyright (c) 2026 exoteric33"; licence text in
 LICENSES/LICENSE.ps2-native-recomp. The project changed to GPL-3.0-or-later on 2026-12-17 (its commit 53c42680);

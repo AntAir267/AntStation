@@ -6,7 +6,7 @@
 
 The second form translates several images as one program (python2/DESIGN.md "Overlays and ERX modules"):
 elf:FILE (an executable at its own addresses; ,code_end=ADDR), raw:FILE@ADDR (bytes at ADDR; ,code_end=ADDR
-where code stops, ,entry=ADDR), erx:FILE@ADDR (a relocatable module placed at ADDR; ,name=NAME). The first image
+where code stops, ,entry=ADDR, ,more_code=LO-HI[+LO-HI...] code after the data), erx:FILE@ADDR (a relocatable module placed at ADDR; ,name=NAME). The first image
 is the main one. liberx import stubs are linked to the images' export tables (tools/liberx.py); calls between
 images become direct C calls; dispatch.c gets a table per image (ee.h guest_ranges); erx_table.c records each
 image's address, size and hash, and images/ holds each ERX image's final bytes (generated: never committed).
@@ -15,7 +15,8 @@ CONFIG_DIR (the game's config/) may hold patches.py (PATCH_ENTRY / PATCH_AFTER /
 address -> C, HOOKS: C prototypes for them, CODE_END: where EE code stops when the ELF has no
 section headers, PATCH_EXCLUDE: [(start, end), ...] code ranges never walked or translated, entered
 only through a PATCH_ENTRY hook at the target: any other call, jump or fall-through into them fails
-the build, naming the address) and extra_entries.txt (one hex address per line).
+the build, naming the address, PATCH_TABLES: {jr address: (table address, entries)} for a switch
+whose table the analysis can't find) and extra_entries.txt (one hex address per line).
 
 Writes OUTDIR/f_NNN.c (one C function per guest function), funcs.h, dispatch.c (guest address to
 C function), image.h and report.txt. Forked from the MCLR port's tools/mipsc.py (public domain): same
@@ -36,6 +37,7 @@ FILE_FUNCS = 300
 # Where the port changes the game (address -> C), as in the MCLR port: set per game from
 # CONFIG_DIR/patches.py; each hook is documented where the game defines it.
 PATCH_ENTRY, PATCH_AFTER, PATCH_JUMP, HOOKS, PATCH_EXCLUDE = {}, {}, {}, [], []
+PATCH_TABLES = {}
 CONFIG = {'dir': None, 'code_end': None}
 
 
@@ -48,6 +50,7 @@ def load_config(d):
         PATCH_ENTRY.update(ns.get('PATCH_ENTRY', {}))
         PATCH_AFTER.update(ns.get('PATCH_AFTER', {}))
         PATCH_JUMP.update(ns.get('PATCH_JUMP', {}))
+        PATCH_TABLES.update(ns.get('PATCH_TABLES', {}))
         HOOKS.extend(ns.get('HOOKS', []))
         PATCH_EXCLUDE.extend(ns.get('PATCH_EXCLUDE', []))
         CONFIG['code_end'] = ns.get('CODE_END')
@@ -194,6 +197,94 @@ def jump_tables(im):
     return tables, unresolved
 
 
+BRANCHES = (4, 5, 6, 7, 0x14, 0x15, 0x16, 0x17)
+LIKELY = (0x14, 0x15, 0x16, 0x17)
+
+
+def sets(x):
+    """The register an instruction of the kinds met before a switch's jump sets (0: none that matters)."""
+    op = x >> 26
+    if op == 0:
+        return (x >> 11) & 31
+    if op in BRANCHES or op in (1, 2, 3, 0x1f, 0x31, 0x39, 0x3f) or 0x28 <= op <= 0x2f:
+        return 0
+    return (x >> 16) & 31
+
+
+def one_register_table(im, a):
+    """GCC's switch with one address register (from Thrill Drive 3's port, 43 there):
+        sltiu c, rI, N; beq(l) c, zero, default; ...; sll rS, rI, 2; lui rB, hi; addu rX, rB, rS; lw rX, lo(rX); jr rX
+    [verified: TD3 0x11b054, printf's flags, table 0x1a9f00; 0x10a878, 0x18389c, 0x321e9c]. Taken only when every one of
+    those instructions is there, in that dataflow, and each of the N entries is a code address."""
+    lo = max(a - 4 * 24, im.text_range(a)[0])
+
+    def setter(reg, before):
+        for b in range(before - 4, lo - 4, -4):
+            if sets(im.w(b)) == reg:
+                return b, im.w(b)
+        return None, 0
+    b, x = setter((im.w(a) >> 21) & 31, a)                          # lw rX, lo(rY)
+    if b is None or x >> 26 != 0x23:
+        return None
+    off = s16(x & 0xffff)
+    b, x = setter((x >> 21) & 31, b)                                # addu rY, rB, rS, in either order
+    if b is None or x >> 26 or x & 0x7ff != 0x21:
+        return None
+    base = shift = None
+    for r in ((x >> 21) & 31, (x >> 16) & 31):
+        c, y = setter(r, b)
+        if c is not None and y >> 26 == 0xf:
+            base = (y & 0xffff) << 16
+        elif c is not None and y >> 26 == 0 and y & 0x7ff == 0x80 and y:
+            shift = (c, (y >> 16) & 31)
+    if base is None or shift is None:
+        return None
+    n = None                                                        # the bound: after the shift [TD3 0x180d2bc] or before it
+    for c in range(shift[0] + 4, a, 4):
+        y = im.w(c)
+        if y >> 26 == 0xb and (y >> 21) & 31 == shift[1]:
+            n = y & 0xffff
+        if sets(y) == shift[1]:
+            break
+    for c in range(shift[0] - 4, lo - 4, -4) if n is None else ():
+        y = im.w(c)
+        if y >> 26 == 0xb and (y >> 21) & 31 == shift[1]:
+            n = y & 0xffff
+            break
+        if c - 4 >= lo and im.w(c - 4) >> 26 in LIKELY:
+            continue                                                # its delay slot runs only when it leaves [TD3 0x128f4c]
+        if sets(y) == shift[1]:
+            # the index comes back from the stack [TD3 0x189018]: the nearest bound above
+            if y >> 26 != 0x23 or (y >> 21) & 31 != 29:
+                return None
+            n = next((im.w(e) & 0xffff for e in range(c - 4, lo - 4, -4) if im.w(e) >> 26 == 0xb), None)
+            break
+    return checked_table(im, (base + off) & 0xffffffff, n) if n else None
+
+
+def checked_table(im, tab, n):
+    """(tab, its n entries) when all of them are code addresses, else None."""
+    t = [im.w(tab + 4 * k) if im.loaded(tab + 4 * k) and im.loaded(tab + 4 * k + 3) else 1 for k in range(n)]
+    return (tab, t) if t and all(im.in_text(v) and not v & 3 for v in t) else None
+
+
+def more_tables(im, tables, unresolved):
+    """The switches jump_tables leaves: PATCH_TABLES ({jr address: (table, entries)}, a table whose address is set far from
+    its jump), then the one-register form. Returns how many it found."""
+    left = []
+    for a in unresolved:
+        t = checked_table(im, *PATCH_TABLES[a]) if a in PATCH_TABLES else one_register_table(im, a)
+        if a in PATCH_TABLES and not t:
+            raise SystemExit('PATCH_TABLES %#x: not %d code addresses at %#x' % (a, PATCH_TABLES[a][1], PATCH_TABLES[a][0]))
+        if t:
+            tables[a] = t
+        else:
+            left.append(a)
+    n = len(unresolved) - len(left)
+    unresolved[:] = left
+    return n
+
+
 def is_start(im, a):
     """Looks like a function's first instruction: addiu sp, sp, -N, or right after a return/tail
     jump (with its delay slot and nop padding)."""
@@ -254,6 +345,14 @@ def find_entries(im, tables):
                 while b < hi_ and im.w(b) == 0:
                     b += 4
                 if b < hi_ and im.w(b) >> 16 == 0x27bd and im.w(b) & 0x8000:
+                    soft.add(b)
+            elif w == 0x03200008 and a not in tables:
+                # `lw t9, n(t9); jr t9`, a virtual call passed on, ends a function too [verified: TD3 0x3d4940 after
+                # 0x3d4938, called through a vtable]
+                b = a + 8
+                while b < hi_ and im.w(b) == 0:
+                    b += 4
+                if b < hi_ and b not in table_targets:
                     soft.add(b)
     extra = set()
     p = os.path.join(CONFIG['dir'] or '', 'extra_entries.txt')
@@ -384,6 +483,8 @@ class Trans:
         return sites
 
     def name(self, a, w):
+        if w & 0xfc0007ff == 0x19:
+            return 'multu'                  # rabbitizer refuses its third operand (rd = LO) [verified: TD3 has it]
         i = R.Instruction(w, a, R.InstrCategory.R5900)
         return i.getOpcodeName() if i.isValid() else None
 
@@ -918,6 +1019,9 @@ class Program(Image):
                 end = int(opts['code_end'], 0) if 'code_end' in opts else base + len(d)
                 img = dict(kind='raw', path=path, name=name, base=base, data=bytearray(d), texts=[(base, end)],
                            filesz=len(d), entry=int(opts['entry'], 0) if 'entry' in opts else None)
+                # more_code=LO-HI[+LO-HI...]: code after the data too (TD3's C++ static constructors, 0x49e800-0x49ebb0)
+                for r in filter(None, opts.get('more_code', '').split('+')):
+                    img['texts'].append(tuple(int(v, 0) for v in r.split('-')))
             elif kind == 'erx':
                 base = int(at, 0)
                 m, entry, code = liberx.place_erx(d, base)
@@ -974,6 +1078,7 @@ def main():
     if PATCH_EXCLUDE:
         im.exclude(PATCH_EXCLUDE)
     tables, unresolved = jump_tables(im)
+    one_reg = more_tables(im, tables, unresolved)
     hard, soft = find_entries(im, tables)
     tr = Trans(im, hard, soft, tables)
     ents = tr.entries
@@ -1034,6 +1139,8 @@ def main():
     with open(os.path.join(out, 'report.txt'), 'w') as f:
         f.write('entries: %d (hard %d, soft %d)\n' % (len(ents), len(hard), len(soft)))
         f.write('jump tables: %d, unresolved jr sites: %d, dynamic jr emitted: %d\n' % (len(tables), len(unresolved), tr.dyn_jr))
+        if one_reg:
+            f.write('jump tables with one address register or from PATCH_TABLES: %d\n' % one_reg)
         f.write('functions entered past code below them: %d\n' % tr.pre_entry)
         f.write('branches into a delay slot: %d%s\n' % (len(tr.slot_targets), ''.join(' %08x@%08x' % (b, e) for e, b in sorted(tr.slot_targets)[:20])))
         for u in unresolved:

@@ -211,6 +211,9 @@ u64 gs_priv_read(u32 a);
 static int vblank_end_pending;
 static u64 vblank_end_us;
 
+void hw_timers_poll(u64 now);              /* hw.c */
+u64 hw_timers_next(void);
+static void deci2_events(CPU *caller);
 static void deliver(void) {
     if (in_irq || !g_intr_enabled) return;
     u64 now = k_now_us();
@@ -315,12 +318,14 @@ static void deliver(void) {
             call_guest(a->fn, i + 1, a->time, a->arg, main_gp);
         }
     }
+    hw_timers_poll(now);
     for (int cause = 0; cause < 15; cause++) {
         if ((intc_pending >> cause) & 1 && (intc_mask >> cause) & 1) {
             intc_pending &= ~(1u << cause);
             run_handlers(intc_h, cause);
         }
     }
+    deci2_events(NULL);
     sif_pump();
     for (int ch = 0; ch < 16; ch++) {
         if ((dmac_pending >> ch) & 1 && (dmac_mask >> ch) & 1) {
@@ -330,13 +335,84 @@ static void deliver(void) {
     }
 }
 
+/* Deci2Call: Sony's debugger link, which some libraries print through (sceTty: open, send, then poll until the "sent" event comes).
+   There is no debugger, so the printed text goes to the log and the events come as if one had taken it [verified: Thrill Drive 3's
+   0x169428 (the handler: 3 = ready for data, 4 = all sent) and 0x1695c0]. */
+typedef struct Deci2 { int used, pending; u32 handler, opt, left; int head; } Deci2;
+static Deci2 deci2[8];
+static int deci2_now = -1;                           /* the socket whose handler runs */
+static void deci2_text(const u8 *s, u32 n) {
+    static char line[512]; static u32 len;
+    for (u32 i = 0; i < n; i++) {
+        if (s[i] == '\n' || len == sizeof line - 1) { line[len] = 0; if (len) LOG("> %s", line); len = 0; if (s[i] == '\n') continue; }
+        if (s[i] >= 32 || s[i] == '\t') line[len++] = (char)s[i];
+    }
+}
+/* the handler's events for whatever was asked to be sent; on the caller's own stack when a thread polls */
+static void deci2_events(CPU *caller) {
+    if (deci2_now >= 0) return;
+    for (int i = 0; i < 8; i++) {
+        Deci2 *d = &deci2[i];
+        if (!d->used || !d->pending) continue;
+        d->pending = 0; d->head = 1; d->left = ~0u;
+        deci2_now = i;
+        for (int k = 0; k < 65 && d->used; k++) {
+            const u32 before = d->left;
+            const int ev = k < 64 && before ? 3 : 4;
+            if (caller) {
+                static CPU h;
+                memset(&h, 0, sizeof h); VF0_FIX((&h));
+                h.fcr31 = 0x01000001;
+                h.r[4].d[0] = (u64)ev; h.r[6].d[0] = SX32(d->opt);
+                h.r[28] = caller->r[28]; h.r[29].d[0] = SX32(((u32)caller->r[29].d[0] - 0x100) & ~15u);
+                in_irq++; guest_fn(d->handler)(&h); in_irq--;
+            } else call_guest(d->handler, (u32)ev, 0, d->opt, main_gp);
+            if (ev == 4) break;
+            if (d->left == before) d->left = 0;     /* it had nothing (more) to send */
+        }
+        deci2_now = -1;
+    }
+}
+static int deci2_call(CPU *c, int fn, u32 param) {
+    const u32 s = param ? RDF32(param) : 0;
+    Deci2 *d = s >= 1 && s <= 8 && deci2[s - 1].used ? &deci2[s - 1] : NULL;
+    switch (fn) {
+    case 1:                                          /* open {protocol, opt, handler, buffer} */
+        for (int i = 0; i < 8; i++) if (!deci2[i].used) {
+            deci2[i] = (Deci2){ .used = 1, .opt = RDF32(param + 4), .handler = RDF32(param + 8) };
+            LOG("Deci2: protocol %#x opened: what it prints goes to the log", s);
+            return i + 1;
+        }
+        return -1;
+    case 2: if (!d) return -1; memset(d, 0, sizeof *d); return 1;
+    case 3: if (!d) return -1; d->pending = 1; return 1;           /* send {socket, destination} */
+    case 4: if (!d) return -1; if (!in_irq) deci2_events(c); return 1;     /* poll {socket} */
+    case 5: case -5: return 0;                       /* receive: nobody writes to us */
+    case 6: case -6: {                               /* from the handler: send {socket, address, bytes}, the first with a 12-byte header */
+        const u32 at = RDF32(param + 4), n = RDF32(param + 8) & 0xffffu;
+        if (!d) return -1;
+        const u8 *p = n ? guest_ptr(at) : NULL, *e = n ? guest_ptr(at + n - 1) : NULL;
+        if (!p || !e || (uintptr_t)e - (uintptr_t)p != n - 1) return n ? -1 : 0;
+        if (d->head && n >= 12) { const u32 total = (u32)(p[0] | p[1] << 8); d->left = total; deci2_text(p + 12, n - 12); }
+        else deci2_text(p, n);
+        d->head = 0;
+        d->left = d->left > n ? d->left - n : 0;
+        return (int)n;
+    }
+    case 7: case -7: if (d) d->pending = 1; return 1;
+    case 16: for (u32 i = 0; s && i < 1024; i++) { const u8 *t = guest_ptr(s + i); if (!t || !*t) break; deci2_text(t, 1); } return 0;     /* kputs {text} */
+    default: return 0;
+    }
+}
+
 static u64 next_event_us(void) {
+    const u64 timer = hw_timers_next();
     u64 t = next_vsync_us;
     if (vblank_end_pending && vblank_end_us < t) t = vblank_end_us;
     for (int i = 0; i < MAX_ALARMS; i++) if (alarms[i].used && alarms[i].due_us < t) t = alarms[i].due_us;
     u64 sif = sif_next_due_us();                /* a held SIF reply (a disc read finishing) */
     if (sif && sif < t) t = sif;
-    return t;
+    return timer < t ? timer : t;
 }
 
 /* Called from syscalls and hardware polls: run due interrupts, then let a better thread run. */
@@ -579,7 +655,7 @@ void guest_syscall(CPU *c, u32 pc) {
     case 0x78: RET(0); break;                          /* SifSetDChain */
     case 0x79: sif_set_reg(A0, A1); RET(1); break;
     case 0x7a: RET(sif_get_reg(A0)); break;
-    case 0x7c: RET(0); break;                          /* Deci2Call */
+    case 0x7c: RET(deci2_call(c, (int)A0, A1)); break;                          /* Deci2Call */
     case 0x7e: RET(0); break;                          /* MachineType */
     case 0x7f: RET(RAM_SIZE); break;                   /* GetMemorySize */
     default:

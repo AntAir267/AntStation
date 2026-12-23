@@ -457,6 +457,7 @@ static int start_module(int idx, const char *path, const char *args, u32 argsize
    clock (sound keeps pace down to 4 fps), and no cap under PS2_VCLOCK, where there are no host stalls and
    every IOP cycle must run for the run to be deterministic. Skipped IOP time is counted and logged at exit. */
 static int g_core_on;
+int iop_core_on(void) { return g_core_on; }
 static u64 g_target;
 #define MAX_CATCH_UP (IOP_CLOCK / 4)
 extern int g_vclock;

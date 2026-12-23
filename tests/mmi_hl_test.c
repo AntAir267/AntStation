@@ -34,6 +34,13 @@ int main(void) {
     c->hi.w[0] = 0; c->lo.w[0] = 0x80000000;
     MMI_PMFHL_SLW(c, 5, 0);
     CHECK(c->r[5].sd[0] == 0x7FFFFFFF, "SLW 0x80000000 positive saturates");
+    /* plzcw: sign-copy bits below the sign bit, per word; the upper half stays */
+    c->r[7].d[0] = 0xffffffff00000001ull; c->r[8].d[0] = 5; c->r[8].d[1] = 0x1234;
+    MMI_PLZCW(c, 8, 7, 0);
+    CHECK(c->r[8].w[0] == 30 && c->r[8].w[1] == 31 && c->r[8].d[1] == 0x1234, "PLZCW 1, -1");
+    c->r[7].d[0] = 0x8000000000000000ull;
+    MMI_PLZCW(c, 8, 7, 0);
+    CHECK(c->r[8].w[0] == 31 && c->r[8].w[1] == 0, "PLZCW 0, 0x80000000");
     /* PMTHL.LW: words 0..3 to LO.w0 HI.w0 LO.w2 HI.w2; w1/w3 kept */
     c->lo.w[1] = 0xaaaa; c->hi.w[3] = 0xbbbb;
     c->r[6].w[0] = 1; c->r[6].w[1] = 2; c->r[6].w[2] = 3; c->r[6].w[3] = 4;

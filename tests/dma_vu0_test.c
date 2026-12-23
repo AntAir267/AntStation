@@ -33,6 +33,8 @@ void k_dmac_raise(int ch) { raised[ch]++; }
 VU g_vu[2];
 const Ps2Game g_game;
 int iop_core_load(const char *path, const u8 *irx, u32 size, const char *args, u32 argsize) { (void)path; (void)irx; (void)size; (void)args; (void)argsize; return -1; }
+u8 g_iop_ram[0x200000];
+void iop_core_run(void) {}
 static u8 vu0_micro[4096], vu0_data[4096];
 static int ran_n; static u32 ran_pc;
 void vu_run(int n, u32 pc) { ran_n = n; ran_pc = pc; g_vu[0].vi[3] += 1; g_vu[0].vf[4].f[1] = 9; g_vu[0].clip = 0x123; }

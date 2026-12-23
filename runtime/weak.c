@@ -15,3 +15,4 @@ __attribute__((weak)) int g_skip_movies;
 __attribute__((weak)) int iop_core_load(const char *path, const u8 *irx, u32 size, const char *args, u32 argsize) { (void)path; (void)irx; (void)size; (void)args; (void)argsize; return -1; }
 __attribute__((weak)) void iop_core_cmd(const u8 *pkt, u32 size) { (void)pkt; (void)size; }
 __attribute__((weak)) void iop_core_run(void) {}
+__attribute__((weak)) int iop_core_on(void) { return 0; }

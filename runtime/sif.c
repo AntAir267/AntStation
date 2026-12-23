@@ -22,12 +22,21 @@ static u32 ee_recv_buf;                        /* EE address (uncached view) of 
 static u32 iop_alloc_ptr = 0x00080000;         /* bump allocator for server buffers */
 
 void iop_alloc_reset(void) { iop_alloc_ptr = 0x00080000; }
-u32 iop_alloc(u32 size) {
-    u32 a = iop_alloc_ptr;
-    iop_alloc_ptr = (iop_alloc_ptr + size + 63) & ~63u;
-    if (iop_alloc_ptr > IOP_RAM) fatal("IOP memory full");
+u32 iop_alloc_try(u32 size) {                    /* 0 when there isn't room */
+    const u32 a = iop_alloc_ptr;
+    if (size > IOP_RAM - a) return 0;
+    const u32 end = (a + size + 63) & ~63u;
+    if (end > IOP_RAM) return 0;
+    iop_alloc_ptr = end;
     return a;
 }
+u32 iop_alloc(u32 size) {
+    const u32 a = iop_alloc_try(size);
+    if (!a) fatal("IOP memory full");
+    return a;
+}
+/* Give a block back when it is the last one still held (a module file, loaded and freed); others stay taken */
+void iop_free_last(u32 addr, u32 size) { if (((addr + size + 63) & ~63u) == iop_alloc_ptr) iop_alloc_ptr = addr; }
 
 /* ------------------------------------------------------------------------- reply queue */
 typedef struct Reply { u8 pkt[128]; u64 due_us; } Reply;   /* due_us: hold until then (0 = now) */
@@ -133,17 +142,19 @@ static const struct { u32 sid; rpc_fn fn; const char *name; } known[] = {
     { 0x80000400, rpc_mc, "MCSERV" },
 };
 
+/* NULL: nobody serves sid (yet) */
 static Server *server_for(u32 sid) {
     for (int i = 0; i < n_servers; i++) if (servers[i].sid == sid) return &servers[i];
+    rpc_fn fn = NULL; const char *name = "unknown";
+    for (unsigned i = 0; i < sizeof known / sizeof *known; i++) if (known[i].sid == sid) { fn = known[i].fn; name = known[i].name; }
+    if (!fn && g_game.rpc_server) fn = g_game.rpc_server(sid, &name);   /* the game's own modules */
+    if (!fn && g_game.late_servers && iop_core_on()) return NULL;           /* game.h */
     if (n_servers == 32) fatal("too many RPC servers");
     Server *s = &servers[n_servers++];
     s->sid = sid;
     s->buff = iop_alloc(0x4000);    /* 16 KB: with 64 KB each, the C servers ran IOP memory out once real modules (GNKSOUND and its banks) load */
     s->addr = iop_alloc(0x40);                 /* stands for the IOP's server struct */
-    s->name = "unknown";
-    for (unsigned i = 0; i < sizeof known / sizeof *known; i++)
-        if (known[i].sid == sid) { s->fn = known[i].fn; s->name = known[i].name; }
-    if (!s->fn && g_game.rpc_server) s->fn = g_game.rpc_server(sid, &s->name);   /* the game's own modules */
+    s->fn = fn; s->name = name;
     return s;
 }
 
@@ -169,6 +180,17 @@ static void do_bind(const u8 *pkt) {
     { u32 sid; memcpy(&sid, pkt + 0x20, 4); if (routed(routed_sid, n_rsid, sid)) { to_core(pkt); return; } }
     u32 sid; memcpy(&sid, pkt + 0x20, 4);
     Server *s = server_for(sid);
+    if (!s) {
+        static u32 told[16]; static int n_told;
+        int known_miss = 0;
+        for (int i = 0; i < n_told; i++) known_miss |= told[i] == sid;
+        if (!known_miss) {
+            LOG("SIF bind %08x: no server yet, answered so (the EE asks again)", sid);
+            if (n_told < 16) told[n_told++] = sid;
+        }
+        rpc_end(pkt, 0x80000009, NULL);
+        return;
+    }
     LOG("SIF bind %08x (%s) -> server %08x buff %08x", sid, s->name, s->addr, s->buff);
     rpc_end(pkt, 0x80000009, s);
 }
@@ -209,7 +231,7 @@ static void command(const u8 *pkt) {
         else { u32 b[2] = { 0, 1 }; reply(0x80000001, b, 8); TRACE("SIF init RPC"); }
         break;
     }
-    case 0x80000003: LOG("SIF IOP reset (opt %u): %s", opt, (const char *)pkt + 0x18); n_servers = 0; n_rsid = n_rcid = 0; boot_end = k_now_us() + 2000; iop_core_reboot(); break;
+    case 0x80000003: LOG("SIF IOP reset (opt %u): %s", opt, (const char *)pkt + 0x18); n_servers = 0; n_rsid = n_rcid = 0; rpc_iop_reset(); boot_end = k_now_us() + 2000; iop_core_reboot(); break;
     case 0x80000009: do_bind(pkt); break;
     case 0x8000000a: do_call(pkt); break;
     default:

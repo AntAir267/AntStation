@@ -30,14 +30,18 @@ void hw_tick(u64 now_us) { (void)now_us; }          /* CSR VSINT/FIELD are the G
 
 /* EE timers 0-3 at 0x10000000/0800/1000/1800: COUNT +0, MODE +0x10, COMP +0x20, HOLD +0x30.
    The count follows real time from the clock MODE selects (bus 147.456 MHz, /16, /256, or
-   HBLANK at 15734 Hz); interrupts on compare/overflow are not raised yet. */
-typedef struct Timer { u32 mode; u64 base_us; u32 base_count; } Timer;
+   HBLANK at 15734 Hz); a compare match or overflow raises INTC 9 + n when
+   MODE enables it (CMPE, OVFE), as Play! does (Source/ee/Timer.cpp). */
+typedef struct Timer { u32 mode; u64 base_us; u32 base_count;
+    u32 flags;                  /* MODE's EQUF (400h) and OVFF (800h) */
+    u64 rem;                    /* the part of a tick already gone, in 1/1000000 ticks */
+} Timer;
 static Timer timers[4];
 /* The BIOS leaves timer 2 running (MODE 82h: counting, bus clock / 256); a game may read its count as a random seed without
    setting it up (ps2-native-recomp 20977e6, NOTICE) */
 static void timers_boot(void) {
     const u32 mode = 0x82;
-    timers[2] = (Timer){ mode, k_now_us(), 0 };
+    timers[2] = (Timer){ .mode = mode, .base_us = k_now_us() };
     memcpy(ee_regs + 0x1010, &mode, 4);
 }
 /* PATH3 looks busy in GIF_STAT for the time its data takes on the bus (2 EE cycles a qword): a game may wait to see it start before
@@ -62,14 +66,49 @@ static u32 path3_busy(void) {
     if (p3_reads++ >= 64) { p3_until = 0; return 0; }
     return 1u << 9 | 3u << 10;                              /* OPH, APATH 3 */
 }
-static double timer_hz(u32 mode) {
-    switch (mode & 3) { case 0: return 147456000.0; case 1: return 9216000.0; case 2: return 576000.0; default: return 15734.0; }
+static u64 timer_hz(u32 mode) {
+    switch (mode & 3) { case 0: return 147456000; case 1: return 9216000; case 2: return 576000; default: return 15734; }
 }
-static u32 timer_count(int t) {
+static u32 timer_comp(int t) { u32 c; memcpy(&c, ee_regs + t * 0x800 + 0x20, 4); c &= 0xffff; return c ? c : 0x10000; }
+/* Bring a timer up to now: its count, the flags for what it passed on the way, and their interrupts. */
+static void timer_advance(int t, u64 now) {
     Timer *tm = &timers[t];
-    if (!(tm->mode & 0x80)) return tm->base_count;
-    double ticks = (double)(k_now_us() - tm->base_us) * timer_hz(tm->mode) / 1e6;
-    return (u32)(tm->base_count + (u64)ticks) & 0xffff;
+    const u64 us = now > tm->base_us ? now - tm->base_us : 0;
+    tm->base_us = now;
+    if (!(tm->mode & 0x80)) return;                         /* CUE */
+    const u64 hz = timer_hz(tm->mode), comp = timer_comp(t), part = us % 1000000 * hz + tm->rem;
+    u64 n = tm->base_count + us / 1000000 * hz + part / 1000000;       /* whole seconds apart: no overflow, however long nobody looked */
+    u32 hit = 0;
+    tm->rem = part % 1000000;
+    if (tm->mode & 0x40) {                                  /* ZRET: back to 0 at the compare value */
+        if (tm->base_count >= comp && n >= 0x10000) { hit |= 0x800; n -= 0x10000; if (n >= comp) { hit |= 0x400; n %= comp; } }
+        else if (tm->base_count < comp && n >= comp) { hit |= 0x400; n %= comp; }
+    } else {
+        if ((tm->base_count < comp && n >= comp) || n >= 0x10000 + comp) hit |= 0x400;
+        if (n >= 0x10000) hit |= 0x800;
+    }
+    tm->base_count = (u32)n & 0xffff;
+    tm->flags |= hit;
+    if (hit & (tm->mode & 0x300) << 2) k_irq_raise(9 + t);
+}
+static u32 timer_count(int t) { timer_advance(t, k_now_us()); return timers[t].base_count; }
+void hw_timers_poll(u64 now) { for (int t = 0; t < 4; t++) if (timers[t].mode & 0x300) timer_advance(t, now); }
+/* when the next timer interrupt is due (for the idle loop), or ~0 */
+u64 hw_timers_next(void) {
+    u64 best = ~0ull;
+    for (int t = 0; t < 4; t++) {
+        const Timer *tm = &timers[t];
+        if (!(tm->mode & 0x80) || !(tm->mode & 0x300)) continue;
+        const u64 comp = timer_comp(t), at = tm->base_count, hz = timer_hz(tm->mode);
+        const u64 to_comp = at < comp ? comp - at : 0x10000 - at + comp, to_end = 0x10000 - at;
+        u64 ticks = ~0ull;
+        if (tm->mode & 0x100) ticks = to_comp;
+        if (tm->mode & 0x200 && to_end < ticks && !(tm->mode & 0x40 && at < comp)) ticks = to_end;
+        if (ticks == ~0ull) continue;
+        const u64 due = tm->base_us + (ticks * 1000000 - tm->rem + hz - 1) / hz;
+        if (due < best) best = due;
+    }
+    return best;
 }
 static int timer_reg(u32 phys, int *t) {
     if (phys >= 0x10002000u) return -1;
@@ -115,6 +154,7 @@ static u64 rd(u32 a, int size) {
     u64 v = 0;
     int t, tr = timer_reg(phys, &t);
     if (tr == 0x00) v = timer_count(t);
+    else if (tr == 0x10) { timer_advance(t, k_now_us()); v = timers[t].mode | timers[t].flags; }
     else if (phys == 0x10003020u) { u32 gif_stat(void); v = gif_stat(); if (!(v & 2)) v |= path3_busy(); }   /* GIF_STAT: PATH3 mask and FIFO (gif.c) */
     else if (phys == 0x1000f000u) v = k_intc_stat();
     else if (phys == 0x1000f010u) v = k_intc_mask();
@@ -168,8 +208,13 @@ static void wr(u32 a, u64 v, int size) {
     note(a, 1, v, size);
     if (phys == 0x1000f000u) { k_intc_ack((u32)v); return; }
     int t, tr = timer_reg(phys, &t);
-    if (tr == 0x00) { timers[t].base_count = (u32)v & 0xffff; timers[t].base_us = k_now_us(); return; }
-    if (tr == 0x10) { timers[t].base_count = timer_count(t); timers[t].base_us = k_now_us(); timers[t].mode = (u32)v & 0x3ff; memcpy(p, &v, size); return; }
+    if (tr == 0x00) { timer_advance(t, k_now_us()); timers[t].base_count = (u32)v & 0xffff; timers[t].rem = 0; return; }
+    if (tr == 0x10) {                                                  /* the two flags clear where a 1 is written */
+        timer_advance(t, k_now_us());
+        timers[t].mode = (u32)v & 0x3ff; timers[t].flags &= ~(u32)v;
+        return;
+    }
+    if (tr == 0x20) timer_advance(t, k_now_us());
     if (phys == 0x1000e010u) {                                         /* D_STAT: clear status bits, toggle mask bits */
         u32 *st = (u32 *)(ee_regs + 0xe010), w = (u32)v;
         *st = (*st & ~(w & 0xffff)) ^ (w & 0xffff0000u);

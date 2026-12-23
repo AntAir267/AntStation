@@ -113,8 +113,14 @@ Vulkan switches for the window (runtime/video.c): `PS2_VK_VALIDATE=1` (the valid
                        (a hook); any call, jump, branch or fall-through into an excluded range without
                        one fails the build with "ADDR calls/jumps to TARGET inside PATCH_EXCLUDE range
                        ...". report.txt lists the ranges and hooks; entries.txt marks hooks "hook".
+                       PATCH_TABLES = {jr address: (table, entries)}: a switch whose table eec.py can't
+                       find itself (report.txt lists the unresolved ones)
 <game>/config/extra_entries.txt   function starts found at run time
 ```
+A program of several images sets `IMAGES` (eec.py's `--image ...` arguments) and `IMAGE_FILES` (the files to
+watch) before the include; `ELF` is then the main one. A game with real IOP modules names them in
+`g_game.iop_modules` (the start of a name is enough for modules it loads from memory); `g_game.file_name` can
+redirect or hide a file asked for through the newer file library (sceFs).
 `make` regenerates `gen/` when eec.py or config/ changes, then builds `build/<BIN>`.
 Game files stay in `~/.local/share/<game>/` (disc/ with the ELF, the .iso, memcard/).
 Python: `.venv` has rabbitizer 1.16.2 (from pip).

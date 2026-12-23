@@ -19,6 +19,12 @@ typedef struct Ps2Game {
     /* IOP modules run for real on the IOP core (iopcore.c), NULL-terminated
        file names such as "GNKSOUND.IRX"; everything else is answered in C */
     const char *const *iop_modules;
+    /* a file name the EE's newer file library sent (sceFs, FILEIO 2.2 on): the name to open instead, NULL for "not there" */
+    const char *(*file_name)(const char *name);
+    /* 1: a bind to an RPC server nobody has registered is answered "none yet", as on the console, and the EE asks again (a module on
+       the IOP core may register late: Thrill Drive 3). 0: it gets a server that answers zeros. Leave 0 when the game binds servers of
+       modules that only stand in, or it asks for ever (TXR0: GNKIMODE's 00099986) */
+    int late_servers;
     void (*vblank)(void);           /* every VBLANK, before the picture is shown (per-frame patches in RAM) */
 } Ps2Game;
 
@@ -43,5 +49,6 @@ void sif_route_rpc(u32 sid);
 void sif_route_cmd(u32 cid);
 int iop_core_load(const char *path, const u8 *irx, u32 size, const char *args, u32 argsize);   /* id >= 0, or -1: C path */
 void iop_core_cmd(const u8 *pkt, u32 size);   /* an EE->IOP command packet for a routed cid / sid */
+int iop_core_on(void);                        /* a module runs, or ran, on the core */
 void iop_core_run(void);                      /* let the IOP catch up; cheap when idle */
 void iop_core_reboot(void);                 /* the EE reset the IOP: modules, threads, libraries and blocks are gone */
