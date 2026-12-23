@@ -9,8 +9,10 @@
 
    PSS = MPEG-2 program stream. Video: stream 0xE0, MPEG-2 640x448 30 fps. Audio: private stream 1
    (0xBD), 4-byte substream header (ff a0 00 00), first packet starts with "SShd" (size 0x18: type 1
-   = 16-bit big-endian PCM, 48000 Hz, 2 channels, interleave 0x200) and "SSbd" + size; then
-   0x200-byte left and right blocks alternate [verified: LOGO.PSS bytes]. */
+   = 16-bit little-endian PCM, 48000 Hz, 2 channels, interleave 0x200) and "SSbd" + size; then
+   0x200-byte left and right blocks alternate [verified: LOGO.PSS bytes; the byte order verified
+   2026-12-22: TXR0's first three movies step 117-298 between left samples read little-endian,
+   ~19,500 read big-endian (noise); F&F's movies are the same]. */
 #define _GNU_SOURCE
 #include <string.h>
 #include <pthread.h>
@@ -51,7 +53,7 @@ static void audio_out(Aud *a, const u8 *p, int len) {
             for (int i = 0; i < ns; i++)
                 for (int c = 0; c < a->ch && c < 2; c++) {
                     const u8 *s = a->buf + c * a->inter + i * 2;
-                    pcm[i * 2 + c] = (s16)(s[0] << 8 | s[1]);
+                    pcm[i * 2 + c] = (s16)(s[1] << 8 | s[0]);
                 }
             if (a->ch == 1) for (int i = 0; i < ns; i++) pcm[i * 2 + 1] = pcm[i * 2];
             if (M.audio) {

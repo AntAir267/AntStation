@@ -61,6 +61,13 @@ const u32 *gs_swizzle_tables(size_t *bytes);  /* for the Vulkan GS (gs_vk.c) */
 /* gs_raster.c */
 void gs_draw(const GsVertex *v, int count);     /* one primitive of g_gs.prim's type */
 
+/* A game's own touch on primitives (enhancements such as a wide picture's HUD). hook gets a copy of
+   the vertices about to be drawn, which it may change; it may also change g_gs.ctx for this one
+   primitive, and then done, called right after the draw, puts it back. NULL (default): nothing. Both
+   the software and the Vulkan GS draw what the hook leaves. */
+extern void (*g_gs_prim_hook)(GsVertex *v, int count);
+extern void (*g_gs_prim_done)(void);
+
 /* gs.c: registers */
 void gs_write_reg(u32 reg, u64 value);          /* A+D / REGLIST register write */
 void gs_write_packed(u32 desc, const u8 *qw);   /* PACKED register descriptor 0x0-0xF */

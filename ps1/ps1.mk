@@ -39,7 +39,7 @@ GEN_CFLAGS = $(OPT) $(PS1_DEFS) -g -fno-strict-aliasing -fwrapv $(WARN) -Wno-unu
 PS1_RUNTIME = main mem hw dma gpu gpu_sw gpu_vk video sio card cdrom xa mdec spu bios interp gte weak prof ovl
 PS1_OBJS = $(foreach f,$(PS1_RUNTIME),$(BUILD)/ps1/$(f).o) $(BUILD)/ps1/pads.o $(BUILD)/ps1/hang.o $(BUILD)/anttools/ant_vk.o $(BUILD)/anttools/ant_vk_cache.o $(BUILD)/anttools/ant_png.o $(BUILD)/anttools/ant_path.o $(BUILD)/anttools/ant_wav.o
 PS1_LIBS = -lpthread -lm -lvulkan -L$(SDL3)/lib -lSDL3 -Wl,-rpath,$(SDL3)/lib
-PS1_HDRS = $(wildcard $(PS1)/runtime/*.h)
+PS1_HDRS = $(wildcard $(PS1)/runtime/*.h) $(PS1)/../runtime/vk13.h
 -include $(PS1)/../tests/local.mk
 JOBS    ?= 4
 

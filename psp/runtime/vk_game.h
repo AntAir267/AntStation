@@ -3,6 +3,7 @@
    ambient occlusion, speed blur) and second city draw are built on these in its game folder. Everything here runs on the thread
    that draws (the GE's own one while game_ge_async() says so), between frame_begin and the present. */
 #pragma once
+#include "../../runtime/vk13.h"
 #include "kernel.h"
 #include "vk.h"
 #include <vulkan/vulkan.h>

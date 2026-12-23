@@ -7,6 +7,13 @@ Not in the repository, used at build time:
     third_party/sdl3      SDL3 (zlib licence), a local build copied from the MCLR port
     rabbitizer            the MIPS decoder, MIT licence, installed in .venv from pip
 
+After PipeKnight's Tokyo Xtreme Racer Zero project (https://github.com/PipeKnight/tokyo-xtreme-racer-zero,
+commit 8250e21, v0.1.16), MIT licence, "Copyright (c) 2026 PipeKnight", "Copyright (c) 2026 Samir Nuri" and
+"Copyright (c) 2026 exoteric33"; licence text in LICENSES/LICENSE.pipeknight-txrz:
+    runtime/pads.c        PADS_PEDALS: triggers as Square / Cross pressure and L2 / R2 on Back + bumper
+                          (its racing-triggers and pad-shoulders patches), written anew in C;
+                          tests/pads_test.c's pedal cases follow its pad test.
+
 Taken from ps2-native-recomp (https://github.com/exoteric33/ps2-native-recomp, commit 9b0eef1),
 MIT licence, "Copyright (c) 2026 Samir Nuri" and "Copyright (c) 2026 exoteric33"; licence text in
 LICENSES/LICENSE.ps2-native-recomp. The project changed to GPL-3.0-or-later on 2026-12-17 (its commit 53c42680);

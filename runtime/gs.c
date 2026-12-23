@@ -226,13 +226,26 @@ static int probe_skip(const GsState *s, u32 prim, int needed) {
     return (skip >> prim) & 1;
 }
 
+void (*g_gs_prim_hook)(GsVertex *v, int count);
+void (*g_gs_prim_done)(void);
+
 static inline void kick(int draw) {
     if (draw) g_gs_kicks++;
     GsState *s = &g_gs;
     u32 prim = (u32)s->prim & 7u;
     int needed = prim == 0 ? 1 : (prim == 1 || prim == 2 || prim == 6) ? 2 : prim == 7 ? 1 : 3;
     if (s->count < needed) return;
-    if (draw && !probe_skip(s, prim, needed)) { trace_draw(s); gs_draw(s->queue, needed); primitives++; }
+    if (draw && !probe_skip(s, prim, needed)) {
+        trace_draw(s);
+        if (g_gs_prim_hook) {
+            GsVertex v[3];
+            memcpy(v, s->queue, (size_t)needed * sizeof *v);
+            g_gs_prim_hook(v, needed);
+            gs_draw(v, needed);
+            if (g_gs_prim_done) g_gs_prim_done();
+        } else gs_draw(s->queue, needed);
+        primitives++;
+    }
     switch (prim) {
     case 2: s->queue[0] = s->queue[1]; s->count = 1; break;                             /* line strip */
     case 4: s->queue[0] = s->queue[1]; s->queue[1] = s->queue[2]; s->count = 2; break; /* triangle strip */

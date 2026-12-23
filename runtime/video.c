@@ -11,6 +11,7 @@
 #include "ant_util.h"
 #include "kernel.h"
 #include "video.h"
+#include "movie.h"
 #include "pad.h"
 #include "pads.h"
 #include "game.h"
@@ -42,12 +43,19 @@ static u32 memtype(u32 bits, VkMemoryPropertyFlags want) {
 }
 
 static void vk_log(const char *line) { LOG("%s", line); }
+float g_video_aspect = 4.0f / 3.0f;
+
 static void video_init_window(int want_headless, const char *dump, int every) {
     dump_dir = dump; dump_every = every > 0 ? every : 1;
     headless = want_headless;
     if (headless) { LOG("video: headless"); return; }
     if (!SDL_Init(SDL_INIT_VIDEO)) { LOG("SDL video: %s; running headless", SDL_GetError()); headless = 1; return; }
-    win = SDL_CreateWindow(g_game.name ? g_game.name : "AntStation", 640 * 2, 448 * 2, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
+    /* PS2_WINDOW=WIDTHxHEIGHT (320x240 to 7680x4320); PS2_FULLSCREEN=1 */
+    int ww = 640 * 2, wh = 448 * 2, aw, ah;
+    const char *ws = getenv("PS2_WINDOW"), *fs = getenv("PS2_FULLSCREEN");
+    if (ws && sscanf(ws, "%dx%d", &aw, &ah) == 2 && aw >= 320 && aw <= 7680 && ah >= 240 && ah <= 4320) { ww = aw; wh = ah; }
+    win = SDL_CreateWindow(g_game.name ? g_game.name : "AntStation", ww, wh,
+        SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | (fs && fs[0] == '1' ? SDL_WINDOW_FULLSCREEN : 0));
     if (!win) fatal("SDL window: %s", SDL_GetError());
     /* PS2_VK_VALIDATE / PS2_VK_DEVICE=<name part>; TXR0_VK_VALIDATE, the old name, still works */
     const char *tv = getenv("TXR0_VK_VALIDATE");
@@ -140,9 +148,12 @@ void video_present_rgba(const u8 *rgba, int w, int h) {
     VkClearColorValue black = { { 0, 0, 0, 1 } };
     VkImageSubresourceRange all = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
     vkCmdClearColorImage(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
-    /* 4:3 picture, letterboxed or pillarboxed in the window */
+    /* the picture in its own shape (4:3 unless the game says otherwise), letterboxed or pillarboxed */
+    float aspect = movie_active() || !(g_video_aspect > 0.5f && g_video_aspect < 8.0f) ? 4.0f / 3.0f : g_video_aspect;
     int dw = swap_w, dh = swap_h;
-    if (dw * 3 > dh * 4) dw = dh * 4 / 3; else dh = dw * 3 / 4;
+    if ((float)dw > (float)dh * aspect) dw = (int)((float)dh * aspect + 0.5f); else dh = (int)((float)dw / aspect + 0.5f);
+    if (dw < 1) dw = 1;
+    if (dh < 1) dh = 1;
     int ox = ((int)swap_w - dw) / 2, oy = ((int)swap_h - dh) / 2;
     VkImageBlit blit = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .srcOffsets = { { 0, 0, 0 }, { w, h, 1 } },
         .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .dstOffsets = { { ox, oy, 0 }, { ox + dw, oy + dh, 1 } } };
@@ -268,3 +279,7 @@ void video_pump(void) {
 }
 
 int video_headless(void) { return headless; }
+int video_window_size(int *w, int *h) {
+    if (headless || !win) return 0;
+    return SDL_GetWindowSizeInPixels(win, w, h);
+}

@@ -50,7 +50,7 @@ $(O)/gen/%.o: gen/%.c gen/funcs.h $(PSP)/runtime/cpu.h
 $(O)/rt/hang.o: $(PSP)/../runtime/hang.c $(PSP)/../runtime/hang.h
 	@mkdir -p $(O)/rt
 	$(CC) $(RTFLAGS) -c -o $@ $<
-$(O)/rt/%.o: $(PSP)/runtime/%.c $(wildcard $(PSP)/runtime/*.h) gen/hle.h gen/image.h
+$(O)/rt/%.o: $(PSP)/runtime/%.c $(wildcard $(PSP)/runtime/*.h) $(PSP)/../runtime/vk13.h gen/hle.h gen/image.h
 	@mkdir -p $(O)/rt
 	$(CC) $(RTFLAGS) -c $< -o $@
 $(O)/anttools/%.o: $(ANTTOOLS)/vk/%.c $(ANTTOOLS)/vk/ant_vk.h
@@ -59,7 +59,7 @@ $(O)/anttools/%.o: $(ANTTOOLS)/vk/%.c $(ANTTOOLS)/vk/ant_vk.h
 $(O)/anttools/%.o: $(ANTTOOLS)/util/%.c $(ANTTOOLS)/util/ant_util.h
 	@mkdir -p $(O)/anttools
 	$(CC) $(RTFLAGS) -c $< -o $@
-$(O)/game/%.o: game/%.c $(wildcard $(PSP)/runtime/*.h) $(wildcard game/*.h) gen/hle.h gen/image.h
+$(O)/game/%.o: game/%.c $(wildcard $(PSP)/runtime/*.h) $(PSP)/../runtime/vk13.h $(wildcard game/*.h) gen/hle.h gen/image.h
 	@mkdir -p $(O)/game
 	$(CC) $(RTFLAGS) $(GAME_CFLAGS) -c $< -o $@
 $(O)/$(BIN): $(GEN_OBJ) $(RT_OBJ) $(GAME_OBJ)

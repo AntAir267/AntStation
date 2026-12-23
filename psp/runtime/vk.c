@@ -7,6 +7,8 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <vulkan/vulkan.h>
+#define VK13_DEFINE
+#include "../../runtime/vk13.h"
 #include "ant_vk.h"
 #include "ant_util.h"
 #include <stdlib.h>
@@ -654,6 +656,8 @@ void vk_init(int headless, int scale) {
     ubo_align = (u32)v.props.limits.minUniformBufferOffsetAlignment;
     LOG("GPU: %s", v.props.deviceName);
     pcache_open();
+    const char *lacks = vk13_load(dev);
+    if (lacks) { LOG("%s has no %s: its driver is too old", v.props.deviceName, lacks); exit(1); }
     push_ds = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(dev, "vkCmdPushDescriptorSetKHR");
     VkShaderModuleCreateInfo si = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof ge_vert, .pCode = ge_vert};
     VKC(vkCreateShaderModule(dev, &si, NULL, &sm_v));

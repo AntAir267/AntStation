@@ -171,6 +171,37 @@ static uint8_t to_u8(int raw, int v) {
     return (uint8_t)(r < 0 ? 0 : r > 255 ? 255 : r);
 }
 
+/* PADS_PEDALS=1, the racing layout: the triggers press Square (left) and Cross (right) as hard as they
+   are pulled, the pressure-sensitive brake and throttle of many PS2 racers. L2 and R2 move to Back +
+   LB / RB; a tap on Back alone is still Select, and so is Back held longer than the chord window.
+   After PipeKnight's Tokyo Xtreme Racer Zero project, MIT (NOTICE): the layout and the chord's rules. */
+uint8_t (*pads_pedal_curve)(int brake, int pull);
+static uint8_t pedal(int brake, int raw) {
+    int pull = raw >> 7;
+    return pads_pedal_curve ? pads_pedal_curve(brake, pull) : (uint8_t)pull;
+}
+#define CHORD 18                        /* VBLANKs to start the chord in: 0.3 s */
+static uint16_t back_chord(int port, uint16_t b) {
+    static struct { int held, used, tap; uint16_t shifted; } st[2];
+    const uint16_t bump = b & (1u << 10 | 1u << 11);
+    int i = port ? 1 : 0, back = b & 1;
+    b &= (uint16_t)~1u;
+    st[i].shifted &= bump;              /* a shifted bumper stays shifted until it is let go, Back up or not */
+    if (back) {
+        if (st[i].held <= CHORD) st[i].held++;
+        if (st[i].used || st[i].held <= CHORD) st[i].shifted |= bump;
+        if (st[i].shifted) st[i].used = 1;
+        if (!st[i].used && st[i].held > CHORD) b |= 1;
+    } else {
+        if (st[i].held && !st[i].used && st[i].held <= CHORD) st[i].tap = 6;
+        st[i].held = st[i].used = 0;
+    }
+    if (st[i].tap) { st[i].tap--; b |= 1; }
+    if (st[i].shifted & 1u << 10) b |= 1u << 8;
+    if (st[i].shifted & 1u << 11) b |= 1u << 9;
+    return b & (uint16_t)~st[i].shifted;
+}
+
 int pads_read(int port, uint16_t *buttons, uint8_t sticks[4], uint8_t pressure[12]) {
     static const struct { int sdl; int bit; } map[] = {
         {SDL_GAMEPAD_BUTTON_BACK, 0}, {SDL_GAMEPAD_BUTTON_LEFT_STICK, 1}, {SDL_GAMEPAD_BUTTON_RIGHT_STICK, 2},
@@ -190,8 +221,17 @@ int pads_read(int port, uint16_t *buttons, uint8_t sticks[4], uint8_t pressure[1
         if (l > lt) lt = l;
         if (r > rt) rt = r;
     }
-    if (lt > 8000) b |= 1u << 8;      /* triggers are L2 / R2 */
-    if (rt > 8000) b |= 1u << 9;
+    static int pedals = -1;
+    if (pedals < 0) { const char *e = getenv("PADS_PEDALS"); pedals = e && e[0] == '1'; }
+    const uint16_t face = b;           /* Cross and Square pressed as buttons: full pressure */
+    if (pedals) {
+        b = back_chord(port, b);
+        if (lt > 1000) b |= 1u << 15;
+        if (rt > 1000) b |= 1u << 14;
+    } else {
+        if (lt > 8000) b |= 1u << 8;      /* triggers are L2 / R2 */
+        if (rt > 8000) b |= 1u << 9;
+    }
     *buttons = b;
     static int round_gate = -1;
     if (round_gate < 0) round_gate = getenv("PADS_ROUND") != NULL;
@@ -202,8 +242,13 @@ int pads_read(int port, uint16_t *buttons, uint8_t sticks[4], uint8_t pressure[1
        triggers, so a pressed button reads full and L2/R2 follow the trigger */
     static const int pbit[12] = { 5, 7, 4, 6, 12, 13, 14, 15, 10, 11, 8, 9 };
     for (int k = 0; k < 12; k++) pressure[k] = (b >> pbit[k]) & 1 ? 255 : 0;
-    if (lt > 8000) pressure[10] = (uint8_t)(lt >> 7);
-    if (rt > 8000) pressure[11] = (uint8_t)(rt >> 7);
+    if (pedals) {
+        if (lt > 1000 && !(face >> 15 & 1)) pressure[7] = pedal(1, lt);
+        if (rt > 1000 && !(face >> 14 & 1)) pressure[6] = pedal(0, rt);
+    } else {
+        if (lt > 8000) pressure[10] = (uint8_t)(lt >> 7);
+        if (rt > 8000) pressure[11] = (uint8_t)(rt >> 7);
+    }
     return any;
 }
 

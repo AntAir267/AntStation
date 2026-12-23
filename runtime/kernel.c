@@ -248,6 +248,7 @@ static void deliver(void) {
             }
         }
         video_pump();
+        if (g_game.vblank) g_game.vblank();
         gs_vsync();
         {   /* PS2_GS_STATS: VIF1/VU1 traffic every 300 VBLANKs, beside gs.c's GIF line (vif.c g_vif_stats) */
             static int on = -1; extern u64 g_vif_stats[8];

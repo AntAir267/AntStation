@@ -27,7 +27,36 @@ static void square_checks(void) {
     }
 }
 
-int main(void) {
+/* PADS_PEDALS=1: triggers as Square / Cross pressure, L2 / R2 on Back + bumper, Back alone still Select */
+static int pedal_checks(void) {
+    setenv("PADS_PEDALS", "1", 1);
+    setenv("PS2_VPADS",
+           "0:0:+,2:0:r16384,4:0:4000,4:0:r16384,6:0:0,6:0:r16384,"      /* half throttle; Cross as well; Cross let go */
+           "8:0:801,8:0:r16384,10:0:800,10:0:r16384,12:0:0,"             /* Back + RB; Back up first; all up */
+           "14:0:1,16:0:0,30:0:1,54:0:0,"                                /* a tap on Back; a long hold */
+           "56:0:l32767,58:0:l0,60:0:800,62:0:0", 1);                    /* full brake; RB alone */
+    pads_init(1);
+    static uint16_t b[70]; static uint8_t p[70][12];
+    for (int i = 0; i < 70; i++) { uint8_t st[4]; int c; step(); b[i] = rd(0, st, p[i], &c); }
+    CHECK(b[3] == 1 << 14 && abs(p[3][6] - 128) <= 2, "half right trigger: Cross at half pressure (%#x, %d)", b[3], p[3][6]);
+    CHECK(b[5] == 1 << 14 && p[5][6] == 255, "Cross pressed as a button wins over a half trigger (%#x, %d)", b[5], p[5][6]);
+    CHECK(b[7] == 1 << 14 && abs(p[7][6] - 128) <= 2, "the button let go: back to the trigger (%#x, %d)", b[7], p[7][6]);
+    CHECK(b[9] == (1 << 14 | 1 << 9) && p[9][11] == 255 && abs(p[9][6] - 128) <= 2, "Back + RB is R2 while driving (%#x, %d, %d)", b[9], p[9][11], p[9][6]);
+    CHECK(b[11] == (1 << 14 | 1 << 9), "Back let go first: RB stays R2 (%#x)", b[11]);
+    CHECK(b[13] == 0, "all let go: no late Select (%#x)", b[13]);
+    CHECK(b[15] == 0 && b[17] == 1, "a tap on Back is Select once it is let go (%#x, %#x)", b[15], b[17]);
+    CHECK(b[26] == 0, "the tap ends (%#x)", b[26]);
+    CHECK(b[40] == 0 && b[52] == 1 && b[55] == 0, "Back held past the chord window is Select until let go (%#x, %#x, %#x)", b[40], b[52], b[55]);
+    CHECK(b[57] == 1 << 15 && p[57][7] == 255, "left trigger: Square, full pressure (%#x, %d)", b[57], p[57][7]);
+    CHECK(b[61] == 1 << 11, "RB alone is R1 (%#x)", b[61]);
+    printf("pads test (pedals): %d checks, %d failed\n", checks, fails);
+    SDL_Quit();
+    return fails != 0;
+}
+
+int main(int argc, char **argv) {
+    (void)argv;
+    if (argc > 1) return pedal_checks();
     square_checks();
     /* the script: silent pad 2 and a resting-stick pad 3 from the start; pad 0 presses cross; pad 1 plugged in
        late presses start; pad 0 unplugged then back; triggers; split screen with slots by identity */

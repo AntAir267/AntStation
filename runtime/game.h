@@ -19,6 +19,7 @@ typedef struct Ps2Game {
     /* IOP modules run for real on the IOP core (iopcore.c), NULL-terminated
        file names such as "GNKSOUND.IRX"; everything else is answered in C */
     const char *const *iop_modules;
+    void (*vblank)(void);           /* every VBLANK, before the picture is shown (per-frame patches in RAM) */
 } Ps2Game;
 
 extern const Ps2Game g_game;

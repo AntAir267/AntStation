@@ -17,6 +17,8 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <vulkan/vulkan.h>
+#define VK13_DEFINE
+#include "../../runtime/vk13.h"
 #include "ant_vk.h"
 #include "ant_util.h"
 #include "gpu.h"
@@ -93,7 +95,9 @@ static void make_vk(void) {
     const int push = ant_vk_has_ext(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
     ps1vk.dual_src = ef2.features.dualSrcBlend; ps1vk.depth_bounds = ef2.features.depthBounds;
     ps1vk.push_ds = push ? (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(dev, "vkCmdPushDescriptorSetKHR") : NULL;
-    vk_renderer_ok = push && e13.dynamicRendering && e13.synchronization2;
+    const char *lacks = vk13_load(dev);
+    vk_renderer_ok = push && e13.dynamicRendering && e13.synchronization2 && !lacks;
+    if (lacks) ps1_logf("video: the driver has no %s\n", lacks);
     if (!vk_renderer_ok) ps1_logf("video: this device lacks what the Vulkan renderer needs (1.3 dynamic rendering, synchronization2, push descriptors)\n");
     vk_made = 1;
 }

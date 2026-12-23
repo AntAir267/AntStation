@@ -16,6 +16,10 @@ void pads_tick(uint64_t vblank);
    With one player every controller drives port 0 (merged: buttons held on any, each stick from the
    controller pushing it furthest); port 1 then reads as unplugged. */
 int pads_read(int port, uint16_t *buttons, uint8_t sticks[4], uint8_t pressure[12]);
+/* PADS_PEDALS=1: how a game wants a trigger's pull (0-255; brake 1 = Square, 0 = Cross) as button
+   pressure. Games often count a light press as full, so a game whose curve is known undoes it here and the
+   trigger's whole travel counts. NULL (default): the pull itself. */
+extern uint8_t (*pads_pedal_curve)(int brake, int pull);
 /* a stick reading (-32768..32767 each axis) stretched from the pad's round gate to a console pad's square one */
 void pads_square(int *x, int *y);
 /* Split screen: n players (1 or 2). Going to 2 gives each used controller (one that has pressed a

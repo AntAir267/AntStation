@@ -2,6 +2,7 @@
    Our own code. */
 #pragma once
 #include <vulkan/vulkan.h>
+#include "../../runtime/vk13.h"
 #include "gpu.h"
 
 typedef struct Ps1Vk {
