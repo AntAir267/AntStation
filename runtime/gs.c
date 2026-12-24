@@ -16,6 +16,7 @@
    the game to clear it); IMR lives in hw.c (GsPutIMR/GsGetIMR there and IMR writes here agree);
    both display circuits are merged by PMODE (ALP or circuit 1's alpha, SLBG, BGCOLOR). */
 #include <string.h>
+#include <time.h>
 #include "kernel.h"
 #include "video.h"
 #include "movie.h"
@@ -254,6 +255,18 @@ static inline void kick(int draw) {
     }
 }
 
+/* A PS2 float as a C one: exponent 255 is no infinity or NaN there, only huge (a VU divide by 0 gives 0x7fffffff),
+   and subnormals are 0. Every other value stays as it is. */
+static float ps2_float(u32 bits) {
+    u32 m = bits & 0x7fffffffu;
+    if (m > 0x7f7fffffu) m = 0x7f7fffffu;                   /* the largest a C float holds */
+    if (m < 0x00800000u) m = 0;
+    bits = (bits & 0x80000000u) | m;
+    float f;
+    memcpy(&f, &bits, 4);
+    return f;
+}
+
 /* XYZ2/XYZF2 kick (draw), XYZ3/XYZF3 only queue the vertex (the strip/fan still advances). */
 static void vertex(u32 x, u32 y, u32 z, u8 f, int draw) {
     GsState *s = &g_gs;
@@ -262,7 +275,7 @@ static void vertex(u32 x, u32 y, u32 z, u8 f, int draw) {
     v->x = x; v->y = y; v->z = z; v->f = f;
     v->r = (u8)s->rgbaq; v->g = (u8)(s->rgbaq >> 8); v->b = (u8)(s->rgbaq >> 16); v->a = (u8)(s->rgbaq >> 24);
     u32 qb = (u32)(s->rgbaq >> 32), sb = (u32)s->st, tb = (u32)(s->st >> 32);
-    memcpy(&v->q, &qb, 4); memcpy(&v->s, &sb, 4); memcpy(&v->t, &tb, 4);
+    v->q = ps2_float(qb); v->s = ps2_float(sb); v->t = ps2_float(tb);
     v->u = (u32)s->uv & 0x3fffu;
     v->v = (u32)(s->uv >> 16) & 0x3fffu;
     kick(draw);
@@ -478,9 +491,26 @@ void gs_vsync(void) {
     if (smode2 & 1u) odd_field ^= 1;
     raise_event(8);                                     /* VSINT */
     gsvk_init();                                        /* PS2_GS_CHECK_FROM: check mode may start here */
-    gsvk_sync();                                        /* the Vulkan GS: run the frame's work (check: compare) */
+    u32 seen[2][2]; int nseen = 0;
+    for (int i = 0; i < 2 && g_gsvk == 1; i++) {
+        Circuit c;
+        if (!(pmode >> i & 1u) || !circuit(i, &c)) continue;
+        u32 pw, ph;
+        gs_page_size(c.psm, &pw, &ph);
+        u32 per_row = c.fbw * 64 / pw;
+        if (!per_row) { nseen = 0; break; }
+        const u32 rows = c.dby + c.h + (c.dbx + c.w - 1) / (per_row * pw) * ph;       /* columns past the width are rows further down */
+        seen[nseen][0] = c.fbp * 256; seen[nseen][1] = c.fbp * 256 + (rows + ph - 1) / ph * per_row * 8192; nseen++;
+    }
+    gsvk_vblank(nseen, seen);                                      /* the Vulkan GS: run the frame's work (check: compare) */
     if (movie_active()) return;
     const u8 *rgba;
     int w, h;
-    if (gs_display_image(&rgba, &w, &h)) video_present_rgba(rgba, w, h);
+    extern double g_gsvk_display;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int shown = gs_display_image(&rgba, &w, &h);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    g_gsvk_display += (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
+    if (shown) video_present_rgba(rgba, w, h);
 }

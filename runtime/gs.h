@@ -47,6 +47,7 @@ extern u8 g_gs_mem[GS_MEM_SIZE];
 
 /* gs_mem.c: local memory */
 u32 gs_bits_per_pixel(u32 psm);
+void gs_page_size(u32 psm, u32 *w, u32 *h);
 u32 gs_read_pixel(u32 psm, u32 bp, u32 bw, u32 x, u32 y);        /* bp in 256-byte blocks, bw in 64 pixels */
 void gs_write_pixel(u32 psm, u32 bp, u32 bw, u32 x, u32 y, u32 value);
 void gs_xfer_start(void);                       /* TRXDIR written: begin the transfer it names */

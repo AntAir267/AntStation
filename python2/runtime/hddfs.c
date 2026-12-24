@@ -229,11 +229,14 @@ static void save_path(const char *part, const char *rel, char *out) {
     resolve(R_SAVE, part, rel, out);
 }
 
+/* All three times are the last write. Linux's own creation time can't be carried over to a copy, and a read moves its access time, but
+   Thrill Drive 3 stores two of a settings file's times and throws the file away when they differ: a copied or restored save folder
+   lost its settings. A copy that keeps the write times (cp -a, a backup, a sync) now keeps the saves. */
 static void host_stat(const struct stat *hs, IofsStat *st) {
     memset(st, 0, sizeof *st);
     st->mode = (S_ISDIR(hs->st_mode) ? IOFS_S_IFDIR : IOFS_S_IFREG) | 0777;
     st->size = S_ISDIR(hs->st_mode) ? 0 : (u64)hs->st_size;
-    iofs_time(hs->st_ctime, st->ctime); iofs_time(hs->st_atime, st->atime); iofs_time(hs->st_mtime, st->mtime);
+    iofs_time(hs->st_mtime, st->ctime); iofs_time(hs->st_mtime, st->atime); iofs_time(hs->st_mtime, st->mtime);
 }
 
 /* ------------------------------------------------------------------------------- pfsN: files */

@@ -118,6 +118,13 @@ u32 gs_bits_per_pixel(u32 psm) {
     default: return 32;
     }
 }
+/* A page's size in pixels as the memory layout has it: PSMT8H/4HL/4HH live in the top byte of 32-bit
+   pixels, so they are laid out as those are, whatever a pixel's own bits say */
+void gs_page_size(u32 psm, u32 *w, u32 *h) {
+    const u32 bits = psm == PSMT8H || psm == PSMT4HL || psm == PSMT4HH ? 32 : gs_bits_per_pixel(psm);
+    *w = bits <= 8 ? 128 : 64;
+    *h = bits == 4 ? 128 : bits == 8 || bits == 16 ? 64 : 32;
+}
 
 u32 gs_read_pixel(u32 psm, u32 bp, u32 bw, u32 x, u32 y) {
     switch (psm) {

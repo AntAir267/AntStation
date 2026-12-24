@@ -122,12 +122,25 @@ static Setup level_setup(const Setup *s, int n) {
     return l;
 }
 
+/* log2 as the GPU computes it (gs_draw.comp gs_log2), step for step: plain adds, multiplies and exact
+   divides, so both round alike; a C library's log2 and a GPU's differ in the last bit. Used only while
+   the GPU GS is on, like its rounding (gs_draw): the software GS alone keeps log2. x > 0. */
+static double gs_log2(double x) {
+    static const double c[12] = { 0.043478260869565216, 0.047619047619047616, 0.05263157894736842, 0.058823529411764705, 0.06666666666666667, 0.07692307692307693, 0.09090909090909091, 0.1111111111111111, 0.14285714285714285, 0.2, 0.3333333333333333, 1.0 };
+    if (!(x < 1.7e308)) return 1024.0;
+    int e;
+    double m = frexp(x, &e) * 2.0; e--;                     /* 1 <= m < 2 */
+    if (m > 1.4142135623730951) { m = m * 0.5; e++; }
+    double f = (m - 1.0) / (m + 1.0), s = f * f, p = c[0];
+    for (int i = 1; i < 12; i++) p = p * s + c[i];
+    return (double)e + p * f * 2.8853900817779268;
+}
 /* LOD = K with LCM = 1, else (log2(1/|Q|) << L) + K. LOD <= 0 magnifies (MMAG, level 0), LOD > 0
    reduces (MMIN): 0/1 nearest/linear on level 0, 2/4 the nearest level (nearest/linear inside it),
    3/5 a blend of the two levels around LOD, never past MXL (GS manual, TEX1). */
 typedef struct Pick { int level; double frac; int linear; } Pick;
 static Pick pick_level(const Setup *s, double q) {
-    double lod = s->lcm ? s->lodk : log2(1.0 / fabs(q)) * (double)(1 << s->lodl) + s->lodk;
+    double lod = s->lcm ? s->lodk : (g_gsvk ? gs_log2(1.0 / fabs(q)) : log2(1.0 / fabs(q))) * (double)(1 << s->lodl) + s->lodk;
     Pick p = { 0, 0.0, 0 };
     if (!(lod > 0.0)) { p.linear = s->mmag != 0; return p; }
     if (s->mmin < 2) { p.linear = (s->mmin & 1) != 0; return p; }
@@ -559,6 +572,14 @@ static void pack_setup(const Setup *s, u32 o[64]) {
         (u32)s->tfx, (u32)s->wms, (u32)s->wmt, (u32)s->mip, s->minu, s->maxu, s->minv, s->maxv, s->ta0, s->ta1,
         (u32)s->aem, s->fogcol, (u32)s->scanmsk, (u32)s->mmag };
     memcpy(o, f, sizeof f);
+    if (s->mip) {                       /* words 59-63: the LOD's settings, then levels 1-6, 14 + 6 bits each */
+        o[59] = (u32)s->lcm | (u32)s->mxl << 1 | (u32)s->mmin << 4 | (u32)s->lodl << 7 | ((u32)(s32)(s->lodk * 16.0) & 0xfffu) << 9;
+        for (int n = 1; n < 7; n++) {
+            const u32 v = (s->lbp[n] & 0x3fffu) | (s->lbw[n] & 0x3fu) << 14, at = (u32)(n - 1) * 20;
+            o[60 + at / 32] |= v << at % 32;
+            if (at % 32 > 12) o[61 + at / 32] |= v >> (32 - at % 32);
+        }
+    }
 }
 static void pack_vertex(const GsVertex *v, u32 *o) {
     o[0] = v->x; o[1] = v->y; o[2] = v->z; o[3] = v->u; o[4] = v->v;
@@ -567,19 +588,19 @@ static void pack_vertex(const GsVertex *v, u32 *o) {
 }
 /* bytes of the frame/Z rows 0..maxy, or a texture's 1<<th rows, whole pages */
 static void span_of(u32 bp, u32 bw, u32 psm, u32 rows, u32 *lo, u32 *hi) {
-    u32 bits = gs_bits_per_pixel(psm);
-    u32 pw = bits <= 8 ? 128 : 64, ph = bits == 4 ? 128 : bits == 8 || bits == 16 ? 64 : 32;
+    u32 pw, ph;
+    gs_page_size(psm, &pw, &ph);
     u32 per_row = bw * 64 / pw; if (!per_row) per_row = 1;
     *lo = bp * 256; *hi = *lo + ((rows + ph - 1) / ph) * per_row * 8192;
 }
 /* The bytes one row of a w-pages-wide buffer can touch: the page row holding y, plus one page for
-   a base pointer that isn't page aligned (a superset; geometry as span_of) */
+   a base pointer inside a page (a superset; geometry as span_of) */
 static void row_span(u32 bp, u32 bw, u32 psm, u32 y0, u32 y1, u32 *lo, u32 *hi) {
-    u32 bits = gs_bits_per_pixel(psm);
-    u32 pw = bits <= 8 ? 128 : 64, ph = bits == 4 ? 128 : bits == 8 || bits == 16 ? 64 : 32;
+    u32 pw, ph;
+    gs_page_size(psm, &pw, &ph);
     u32 per_row = bw * 64 / pw; if (!per_row) per_row = 1;
     u32 r = per_row * 8192;
-    *lo = bp * 256 + (y0 / ph) * r; *hi = bp * 256 + (y1 / ph + 1) * r + 8192;
+    *lo = bp * 256 + (y0 / ph) * r; *hi = bp * 256 + (y1 / ph + 1) * r + (bp & 31u ? 8192u : 0u);
 }
 /* [lo, hi) byte ranges; one running past 4 MB wraps to 0 in GS memory, so it meets everything */
 static int ranges_meet(u32 a_lo, u32 a_hi, u32 b_lo, u32 b_hi) {
@@ -593,61 +614,164 @@ static u32 tex_reach(int mode, u32 size, u32 min, u32 max) {
     if (mode == 3) return min | max;
     return size - 1;
 }
+/* how many texels wide a buffer's page row is (page_address): a column past it lies in a later page row */
+static u32 row_width(u32 bw, u32 psm) {
+    u32 pw, ph;
+    gs_page_size(psm, &pw, &ph);
+    u32 per_row = bw * 64 / pw;
+    return (per_row ? per_row : 1u) * pw;
+}
+/* The rows that reading out to column ureach adds below row y: a column past the width is column x less
+   the width, one page row further down (the page's number is x / its width + y / its height * pages in a row) */
+static int rows_past_width(u32 bw, u32 psm, u32 ureach) {
+    u32 pw, ph;
+    gs_page_size(psm, &pw, &ph);
+    return (int)(ureach / row_width(bw, psm) * ph);
+}
+/* The first and last texel one axis (0: u, 1: v) of a textured primitive reads (kind 2: a triangle, 3: a sprite covering
+   pixels p0..p1): often far less than the texture's size says. A game names a 1024-wide texture for a 640-wide
+   buffer because sizes are powers of two (F&F's frame copy, Thrill Drive 3's full-screen effects), and counting all
+   1024 looked like an overlap with the frame.
+   Sprite: the texels of its own end pixels, with sprite()'s arithmetic, operation for operation. Each operation's
+   rounding keeps order (a <= b gives round(a) <= round(b)), so the two bound every pixel between them exactly: no margin,
+   which would push a sprite starting at texel 0 below it.
+   (No step may be fused: -ffp-contract=off here, `precise` and an exact ddiv in gs_draw.comp, which gsvk's self-test checks.)
+   Triangle: with every Q above 0, S/Q inside it stays between the vertices' values; the weights' own rounding
+   can pass a vertex by far less than the 1e-6 texel allowed for it. With one Q for all three the texel is also linear
+   in x and y, so the pixels' own rectangle (px, py) bounds it more tightly: a 480-row copy reads row 479 last, not
+   the vertex's 480, which lies in the next buffer. (Range and the triangle case from Thrill Drive 3.) */
+static void prim_reach(const Setup *s, const GsVertex *v, u32 kind, int axis, const s64 px[2], const s64 py[2], u32 *lo_out, u32 *hi_out) {
+    const s64 p0 = axis ? py[0] : px[0], p1 = axis ? py[1] : px[1];
+    const int mode = axis ? s->wmt : s->wms, size = 1 << (axis ? s->th : s->tw);
+    const u32 min = axis ? s->minv : s->minu, max = axis ? s->maxv : s->maxu;
+    *lo_out = 0; *hi_out = tex_reach(mode, (u32)size, min, max);
+    if (mode == 3 || (mode == 2 && min > max)) return;
+    Attr a[3];
+    const int n = kind == 2 ? 3 : 2;
+    for (int i = 0; i < n; i++) attr_of(s, &v[i], &a[i]);
+    const s64 o = axis ? s->ofy : s->ofx, A = (s64)(axis ? v[0].y : v[0].x) - o, B = (s64)(axis ? v[1].y : v[1].x) - o;
+    const double d = (double)(B - A), eps = kind == 2 ? 1e-6 : 0.0;
+    double lo = 0, hi = 0, cv[3];
+    for (int k = 0; k < n; k++) {
+        double t, q;
+        if (kind == 2) { t = axis ? a[k].t : a[k].s; q = a[k].q; if (!s->fst && !(q > 0)) return; }
+        else {
+            const double t0 = axis ? a[0].t : a[0].s, t1 = axis ? a[1].t : a[1].s;
+            t = t0 + (t1 - t0) * (d != 0 ? ((double)(k ? p1 : p0) * 16 - (double)A) / d : 0);
+            q = a[1].q != 0.0 ? a[1].q : 1.0;
+        }
+        double c = s->fst ? t / 16.0 : t / q * (double)size;
+        if (!(c > -1e6 && c < 1e6)) return;                 /* NaN or huge */
+        cv[k] = c;
+        if (!k || c < lo) lo = c;
+        if (!k || c > hi) hi = c;
+    }
+    if (kind == 2 && (s->fst || (a[0].q == a[1].q && a[0].q == a[2].q))) {
+        const double x1 = (double)v[1].x - v[0].x, y1 = (double)v[1].y - v[0].y, x2 = (double)v[2].x - v[0].x, y2 = (double)v[2].y - v[0].y;
+        const double area = x1 * y2 - x2 * y1, w = fabs(x1) + fabs(x2), h = fabs(y1) + fabs(y2);
+        if (fabs(area) * 64 >= w * h && area != 0) {        /* not a sliver, where rounding would grow past eps */
+            const double gx = ((cv[1] - cv[0]) * y2 - (cv[2] - cv[0]) * y1) / area, gy = ((cv[2] - cv[0]) * x1 - (cv[1] - cv[0]) * x2) / area;
+            const double X0 = (double)((s64)v[0].x - s->ofx), Y0 = (double)((s64)v[0].y - s->ofy);
+            double rlo = 0, rhi = 0;
+            for (int k = 0; k < 4; k++) {
+                const double c = cv[0] + gx * ((double)px[k & 1] * 16 - X0) + gy * ((double)py[k >> 1] * 16 - Y0);
+                if (!k || c < rlo) rlo = c;
+                if (!k || c > rhi) rhi = c;
+            }
+            if (rlo > lo) lo = rlo;
+            if (rhi < hi) hi = rhi;
+            if (lo > hi) return;                            /* no pixel inside, or rounding: as declared */
+        }
+    }
+    const double half = s->mmag ? 0.5 : 0.0;                /* linear: two texels (no mipmaps here: MMAG decides) */
+    const int first = (int)floor(lo - half - eps), last = (int)floor(hi - half + eps) + (s->mmag ? 1 : 0);
+    if (mode == 0 && (first < 0 || last >= size)) return;
+    *lo_out = (u32)wrap_coord(first, size, mode, min, max);
+    *hi_out = (u32)wrap_coord(last, size, mode, min, max);
+}
 /* Z is read for the test (GEQUAL, GREATER) or written (ZMSK 0), with ZTE on; ALWAYS with ZMSK 1
    touches no Z, wherever ZBP points */
 static int z_used(const Setup *s) { return s->zte && (s->ztst >= 2 || !s->zmsk); }
 
-/* A sprite that reads its own output (TXR0's flipped self-copy) in row bands instead of one
-   invocation for the whole sprite. The CPU draws rows top to bottom. A band is a run of rows whose
-   texel reads (all of them, as page rows) never touch what the band itself writes (frame and Z page
-   rows). So every texel a band reads is either written by an earlier band, which has finished (a
-   barrier follows every dispatch), or not written until after the band; that is exactly what the
-   CPU reads there. A row whose reads meet its own writes is drawn serially, in the CPU's pixel order.
-   The texel rows of a screen row are a superset: t at the row's top and bottom edge, 2 texels more
-   each side (bilinear's neighbour, rounding), wrapped as the sampler does or the whole texture.
-   Returns the band count (0: leave it serial). PS2_GSVK_NOBAND=1 keeps the all-serial path. */
-static int self_bands(const Setup *s, const GsVertex *v, int miny, int maxy, u32 *rows, int max) {
-    static int noband = -1;
-    if (noband < 0) noband = getenv("PS2_GSVK_NOBAND") != NULL;
-    if (noband) return 0;
-    s64 Y0 = (s64)v[0].y - s->ofy, Y1 = (s64)v[1].y - s->ofy;
-    double dy = (double)(Y1 - Y0);
+/* Two buffers seen as one: with the same swizzle and width, and whole page rows apart, texel (x, y) of B is
+   exactly texel (x, y + shift) of A, so rows can be compared instead of the pages holding them. 0: no
+   such relation. The caller keeps to coordinates inside the width and to ranges that don't wrap at 4 MB. */
+int gs_rows_related(u32 bpa, u32 psma, u32 bpb, u32 psmb, u32 bw, int *shift) {
+    static const u8 cls[64] = { [PSMCT32] = 1, [PSMCT24] = 1, [PSMT8H] = 1, [PSMT4HL] = 1, [PSMT4HH] = 1, [PSMZ32] = 2, [PSMZ24] = 2,
+        [PSMCT16] = 3, [PSMCT16S] = 4, [PSMZ16] = 5, [PSMZ16S] = 6, [PSMT8] = 7, [PSMT4] = 8 };
+    const u32 c = cls[psma & 63u];
+    if (!c || c != cls[psmb & 63u] || bpa % 32 || bpb % 32) return 0;
+    u32 pw, ph;
+    gs_page_size(psma, &pw, &ph);
+    const int per_row = (int)(bw * 64 / pw);
+    const int pages = ((int)bpb - (int)bpa) / 32;
+    if (per_row < 1 || pages % per_row) return 0;
+    *shift = pages / per_row * (int)ph;
+    return 1;
+}
+/* rows a0-a1 of buffer A against rows b0-b1 of B: exactly where they are related, else by their pages */
+typedef struct Pair { int rel, shift; u32 abp, abw, apsm, bbp, bbw, bpsm; } Pair;
+static Pair pair_of(int exact, u32 abp, u32 abw, u32 apsm, u32 bbp, u32 bbw, u32 bpsm) {
+    Pair p = { 0, 0, abp, abw, apsm, bbp, bbw, bpsm };
+    p.rel = exact && abw == bbw && gs_rows_related(abp, apsm, bbp, bpsm, abw, &p.shift);
+    return p;
+}
+static int rows_meet(const Pair *p, int a0, int a1, int b0, int b1) {
+    if (p->rel) return a0 <= b1 + p->shift && b0 + p->shift <= a1;
+    u32 al, ah, bl, bh;
+    row_span(p->abp, p->abw, p->apsm, (u32)a0, (u32)a1, &al, &ah);
+    row_span(p->bbp, p->bbw, p->bpsm, (u32)b0, (u32)b1, &bl, &bh);
+    return ranges_meet(al, ah, bl, bh);
+}
+/* The texel rows a sprite's screen row y reads, exactly: V is the same across the row, and this is
+   sprite()'s own arithmetic. 0: can't say (NaN, huge). */
+static int tex_rows(const Setup *s, const GsVertex *v, int y, int *t0, int *t1) {
     Attr a, b;
     attr_of(s, &v[0], &a);
     attr_of(s, &v[1], &b);
-    double q = s->fst ? 1.0 : (b.q != 0.0 ? b.q : 1.0);
-    int th = 1 << s->th;
-    /* a texture whose reach is wider than its buffer reads outside its page rows: all serial */
-    if (tex_reach(s->wms, 1u << s->tw, s->minu, s->maxu) + 1 > (s->tbw ? s->tbw : 1u) * 64u) return 0;
-    int vreach = (int)tex_reach(s->wmt, 1u << s->th, s->minv, s->maxv), zu = z_used(s);
-    int n = 0, open = 0;
-    u32 bf_lo = 0, bf_hi = 0, bz_lo = 0, bz_hi = 0, br_lo = 0, br_hi = 0;
+    const s64 Y0 = (s64)v[0].y - s->ofy, Y1 = (s64)v[1].y - s->ofy;
+    const double dy = (double)(Y1 - Y0), q = s->fst ? 1.0 : (b.q != 0.0 ? b.q : 1.0), size = (double)(1 << s->th);
+    const double t = a.t + (b.t - a.t) * (dy != 0 ? ((double)y * 16 - (double)Y0) / dy : 0), c = s->fst ? t / 16.0 : t / q * size;
+    if (!(c > -1e6 && c < 1e6)) return 0;
+    int lo = (int)floor(s->mmag ? c - 0.5 : c), hi = s->mmag ? lo + 1 : lo;
+    const int n = 1 << s->th;
+    if (s->wmt == 3 || (s->wmt == 2 && s->minv > s->maxv) || (s->wmt == 0 && (lo < 0 || hi >= n))) {
+        *t0 = 0; *t1 = (int)tex_reach(s->wmt, (u32)n, s->minv, s->maxv);
+        return 1;
+    }
+    *t0 = wrap_coord(lo, n, s->wmt, s->minv, s->maxv); *t1 = wrap_coord(hi, n, s->wmt, s->minv, s->maxv);
+    return 1;
+}
+/* A sprite that reads its own output, or whose Z and frame ranges meet, in row bands instead of one
+   invocation for all of it. The CPU draws rows top to bottom. A band is a run of rows that reads no texel
+   the band itself writes (frame or Z), and whose frame rows touch none of its Z rows. So what a band reads was
+   written by an earlier band, which has finished (a barrier follows every dispatch), or isn't written until
+   after it: exactly what the CPU reads there. A row that touches itself is drawn serially, in the CPU's
+   pixel order. Rows are compared as rows where the buffers line up (gs_rows_related), else by pages. A
+   frame and Z at the same rows are the same word for the same pixel only, so they don't meet.
+   TXR0's title squashes its screen into its own lower half (row y reads 2(y - 112)): 7 bands. F&F
+   clears 512 rows of a 448-row frame onto its first Z rows: 2 bands. reads = 0: no texture in its own
+   output. exact = 0: something wraps at 4 MB. Returns the band count (0: all serial).
+   PS2_GSVK_NOBAND=1 keeps the all-serial path. */
+static int self_bands(const Setup *s, const GsVertex *v, int miny, int maxy, int reads, int exact, u32 ureach, u32 *rows, int max) {
+    static int noband = -1;
+    if (noband < 0) noband = getenv("PS2_GSVK_NOBAND") != NULL;
+    if (noband) return 0;
+    const int past = reads ? rows_past_width(s->tbw, s->tpsm, ureach) : 0;
+    const int zu = z_used(s);
+    const Pair ft = pair_of(exact, s->fbp, s->fbw, s->fpsm, s->tbp, s->tbw, s->tpsm), zt = pair_of(exact, s->zbp, s->fbw, s->zpsm, s->tbp, s->tbw, s->tpsm),
+               fz = pair_of(exact, s->fbp, s->fbw, s->fpsm, s->zbp, s->fbw, s->zpsm);
+    const int fzm = zu && !(fz.rel && fz.shift == 0);
+    int n = 0, open = 0, ya = 0, ra = 0, rb = 0;
     for (int y = miny; y <= maxy; y++) {
-        double vv[2];
-        for (int k = 0; k < 2; k++) {
-            double ty = dy != 0 ? ((double)(y + k) * 16 - (double)Y0) / dy : 0;
-            double t = a.t + (b.t - a.t) * ty;
-            vv[k] = s->fst ? t / 16.0 : t / q * (double)th;
-        }
-        double vlo = vv[0] < vv[1] ? vv[0] : vv[1], vhi = vv[0] < vv[1] ? vv[1] : vv[0];
-        if (!(vlo > -1e9 && vhi < 1e9)) return 0;           /* NaN or huge: leave it serial */
-        int t0 = (int)floor(vlo) - 2, t1 = (int)floor(vhi) + 2;
-        if (s->wmt == 1) {                /* CLAMP: both ends into the texture; all above it reads row 0, all below it the last */
-            t0 = t0 < 0 ? 0 : t0 > th - 1 ? th - 1 : t0;
-            t1 = t1 < 0 ? 0 : t1 > th - 1 ? th - 1 : t1;
-        }
-        else if (!(s->wmt == 0 && t0 >= 0 && t1 < th)) { t0 = 0; t1 = vreach; }
-        u32 r_lo, r_hi, f_lo, f_hi, z_lo = 0, z_hi = 0;
-        row_span(s->tbp, s->tbw, s->tpsm, (u32)t0, (u32)t1, &r_lo, &r_hi);
-        row_span(s->fbp, s->fbw, s->fpsm, (u32)y, (u32)y, &f_lo, &f_hi);
-        if (zu) row_span(s->zbp, s->fbw, s->zpsm, (u32)y, (u32)y, &z_lo, &z_hi);
-        int own = ranges_meet(r_lo, r_hi, f_lo, f_hi) || (zu && ranges_meet(r_lo, r_hi, z_lo, z_hi));
+        int t0 = 0, t1 = 0;
+        if (reads && !tex_rows(s, v, y, &t0, &t1)) return 0;
+        t1 += past;
+        const int own = (reads && (rows_meet(&ft, y, y, t0, t1) || (zu && rows_meet(&zt, y, y, t0, t1)))) || (fzm && rows_meet(&fz, y, y, y, y));
         if (open) {
-            u32 nr_lo = r_lo < br_lo ? r_lo : br_lo, nr_hi = r_hi > br_hi ? r_hi : br_hi;
-            u32 nf_lo = f_lo < bf_lo ? f_lo : bf_lo, nf_hi = f_hi > bf_hi ? f_hi : bf_hi;
-            u32 nz_lo = z_lo < bz_lo ? z_lo : bz_lo, nz_hi = z_hi > bz_hi ? z_hi : bz_hi;
-            if (!own && !ranges_meet(nr_lo, nr_hi, nf_lo, nf_hi) && !(zu && ranges_meet(nr_lo, nr_hi, nz_lo, nz_hi))) {
-                br_lo = nr_lo; br_hi = nr_hi; bf_lo = nf_lo; bf_hi = nf_hi; bz_lo = nz_lo; bz_hi = nz_hi;
+            const int na = t0 < ra ? t0 : ra, nb = t1 > rb ? t1 : rb;
+            if (!own && !(reads && (rows_meet(&ft, ya, y, na, nb) || (zu && rows_meet(&zt, ya, y, na, nb)))) && !(fzm && rows_meet(&fz, ya, y, ya, y))) {
+                ra = na; rb = nb;
                 rows[3 * (n - 1) + 1] = (u32)y;
                 continue;
             }
@@ -656,16 +780,54 @@ static int self_bands(const Setup *s, const GsVertex *v, int miny, int maxy, u32
         if (own && n && rows[3 * n - 1] && rows[3 * n - 2] == (u32)y - 1) { rows[3 * n - 2] = (u32)y; continue; }
         if (n == max) return 0;
         rows[3 * n] = (u32)y; rows[3 * n + 1] = (u32)y; rows[3 * n + 2] = (u32)own; n++;
-        if (!own) { open = 1; br_lo = r_lo; br_hi = r_hi; bf_lo = f_lo; bf_hi = f_hi; bz_lo = z_lo; bz_hi = z_hi; }
+        if (!own) { open = 1; ya = y; ra = t0; rb = t1; }
     }
     return n;
 }
 
+/* A triangle reading its own output: does every pixel read only texels at or before it in both x and y, or only at or
+   after it in both? Then tiles in waves draw it exactly (gsvk_draw_waves). Needs the texture to be the frame's own
+   layout (gs_rows_related) and one Q, which makes the texel's distance from its pixel linear: the
+   vertices' distances bound every pixel's, since a drawn pixel lies inside the triangle (its weights are 0
+   to 1 and add up to 1, so rounding moves the texel by far less than eps). Thrill Drive 3's glow: a 640x480 strip over
+   itself a pixel up and left of the picture, then one in place. */
+static int waves_ok(const Setup *s, const GsVertex *v, const int p0[2], const int p1[2], u32 ureach) {
+    int shift = 0, before = 1, after = 1;
+    if (s->mip || s->tbw != s->fbw || ureach >= s->tbw * 64u || !gs_rows_related(s->fbp, s->fpsm, s->tbp, s->tpsm, s->fbw, &shift)) return 0;
+    Attr a[3];
+    for (int i = 0; i < 3; i++) attr_of(s, &v[i], &a[i]);
+    if (!s->fst && (!(a[0].q > 0) || a[1].q != a[0].q || a[2].q != a[0].q)) return 0;
+    const double eps = 1e-6;
+    for (int axis = 0; axis < 2; axis++) {
+        const int mode = axis ? s->wmt : s->wms, size = 1 << (axis ? s->th : s->tw), sh = axis ? shift : 0;
+        const int L = mode == 2 ? (int)(axis ? s->minv : s->minu) : 0, H = mode == 2 ? (int)(axis ? s->maxv : s->maxu) : size - 1;
+        if (mode == 3 || L > H) return 0;
+        double lo = 0, hi = 0, dlo = 0, dhi = 0;            /* texel; texel (as a frame coordinate) less pixel */
+        for (int i = 0; i < 3; i++) {
+            const double t = axis ? a[i].t : a[i].s, c = s->fst ? t / 16.0 : t / a[i].q * (double)size;
+            if (!(c > -1e6 && c < 1e6)) return 0;
+            const double d = c + sh - (double)((s64)(axis ? v[i].y : v[i].x) - (axis ? s->ofy : s->ofx)) / 16.0;
+            if (!i || c < lo) lo = c;
+            if (!i || c > hi) hi = c;
+            if (!i || d < dlo) dlo = d;
+            if (!i || d > dhi) dhi = d;
+        }
+        const double half = s->mmag ? 0.5 : 0.0;            /* linear: texels floor(c - 0.5) and the next */
+        const int first = (int)floor(lo - half - eps), last = (int)floor(hi - half + eps) + (s->mmag ? 1 : 0);
+        if (mode == 0 && (first < 0 || last >= size)) return 0;
+        int b = dhi + eps < (s->mmag ? 0.5 : 1.0), f = dlo - eps >= half;
+        if (first < L && L + sh > p0[axis]) b = 0;          /* clamping moves a texel right or down past its pixel */
+        if (last > H && H + sh < p1[axis]) f = 0;           /* ... or left or up */
+        before &= b; after &= f;
+    }
+    return before || after;
+}
+
 /* 1: the GPU took it (or there was nothing to draw); 0: the CPU must draw it */
+extern u64 g_gsvk_cpu_why[6];           /* gs_vk.c, PS2_GSVK_PROF */
 static int to_gpu(const Setup *s, const GsVertex *v, int count) {
     u32 prim = g_gs.prim & 7u, kind;
     s64 minx, maxx, miny, maxy;
-    if (s->mip) return 0;
     if (prim >= 3 && prim <= 5 && count >= 3) {
         kind = 2;
         s64 X[3], Y[3];
@@ -680,11 +842,11 @@ static int to_gpu(const Setup *s, const GsVertex *v, int count) {
         s64 left = X0 < X1 ? X0 : X1, right = X0 < X1 ? X1 : X0, top = Y0 < Y1 ? Y0 : Y1, bottom = Y0 < Y1 ? Y1 : Y0;
         minx = imax(s->scax0, (int)ceil_div(left, 16)); maxx = imin(s->scax1, (int)ceil_div(right, 16) - 1);
         miny = imax(s->scay0, (int)ceil_div(top, 16)); maxy = imin(s->scay1, (int)ceil_div(bottom, 16) - 1);
-    } else return 0;                    /* points, lines */
+    } else { g_gsvk_cpu_why[prim == 0 || prim == 7 ? 1 : 2]++; return 0; }   /* points, lines */
     if (minx > maxx || miny > maxy) return 1;
     /* x past the frame buffer's width reaches the next page row, so two pixels of one dispatch could
        share a word; the CPU draws such a draw (rare: a scissor wider than FBW) */
-    if ((u32)maxx >= s->fbw * 64u) return 0;
+    if ((u32)maxx >= s->fbw * 64u) { g_gsvk_cpu_why[3]++; return 0; }
     u32 su[64], pr[48] = { 0 };
     pack_setup(s, su);
     pr[0] = kind; pr[2] = (u32)minx; pr[3] = (u32)maxx; pr[4] = (u32)miny; pr[5] = (u32)maxy;
@@ -696,28 +858,59 @@ static int to_gpu(const Setup *s, const GsVertex *v, int count) {
     span_of(s->fbp, s->fbw, s->fpsm, (u32)maxy + 1, &wlo, &whi);      /* fbp, zbp: in 256-byte blocks */
     if (zu) span_of(s->zbp, s->fbw, s->zpsm, (u32)maxy + 1, &zlo, &zhi);
     /* the CPU draws these, where two pixels of one dispatch can share a word: a frame or Z range
-       longer than GS memory (it meets itself), or Z meeting the frame (one pixel's Z word is
-       another's colour) */
-    if (whi - wlo > GS_MEM_SIZE || (zu && (zhi - zlo > GS_MEM_SIZE || ranges_meet(wlo, whi, zlo, zhi)))) return 0;
+       longer than GS memory (it meets itself), or a triangle's Z meeting the frame (one pixel's Z word
+       is another's colour). A sprite's goes in row bands (self_bands). */
+    const int zmeets = zu && ranges_meet(wlo, whi, zlo, zhi);
+    const int exact = whi <= GS_MEM_SIZE && zhi <= GS_MEM_SIZE;
+    if (whi - wlo > GS_MEM_SIZE || (zu && zhi - zlo > GS_MEM_SIZE) || (zmeets && kind != 3)) { g_gsvk_cpu_why[4]++; return 0; }
     if (zu) {
         if (zlo < wlo) wlo = zlo;
         if (zhi > whi) whi = zhi;
     }
+    u32 ur = 0;
     if (s->tme) {
-        /* the rows and width the sampler can reach (region clamp and repeat go past TW x TH) */
-        u32 ur = tex_reach(s->wms, 1u << s->tw, s->minu, s->maxu), vr = tex_reach(s->wmt, 1u << s->th, s->minv, s->maxv);
-        span_of(s->tbp, s->tbw, s->tpsm, vr + 1, &tlo, &thi);
-        /* a texture reaching wider than its buffer reads past its page rows: may read anything */
-        if (ur + 1 > (s->tbw ? s->tbw : 1u) * 64u) { tlo = 0; thi = GS_MEM_SIZE; }
+        u32 ul = 0, vl = 0, vr;
+        const s64 px[2] = { minx, maxx }, py[2] = { miny, maxy };
+        if (s->mip) {                   /* the level, and so the texel, isn't known: all of level 0, then of the others */
+            ur = tex_reach(s->wms, 1u << s->tw, s->minu, s->maxu); vr = tex_reach(s->wmt, 1u << s->th, s->minv, s->maxv);
+        } else {
+            prim_reach(s, v, kind, 0, px, py, &ul, &ur);
+            prim_reach(s, v, kind, 1, px, py, &vl, &vr);
+        }
+        /* a column past the buffer's width lies that many page rows further on */
+        row_span(s->tbp, s->tbw, s->tpsm, vl, vr + (u32)rows_past_width(s->tbw, s->tpsm, ur), &tlo, &thi);
+        for (int n = 1; s->mip && n <= s->mxl; n++) {
+            const Setup l = level_setup(s, n);
+            u32 lo, hi;
+            row_span(l.tbp, l.tbw, l.tpsm, 0, tex_reach(l.wmt, 1u << l.th, l.minv, l.maxv) +
+                     (u32)rows_past_width(l.tbw, l.tpsm, tex_reach(l.wms, 1u << l.tw, l.minu, l.maxu)), &lo, &hi);
+            if (lo < tlo) tlo = lo;
+            if (hi > thi) thi = hi;
+        }
     }
-    if (kind == 3 && thi > tlo && ranges_meet(tlo, thi, wlo, whi)) {     /* reads what it writes */
+    const int reads = thi > tlo && ranges_meet(tlo, thi, wlo, whi);
+    if (kind == 3 && (reads || zmeets)) {     /* reads what it writes, or its Z is in its frame */
         static u32 rows[3 * 2048];
-        int n = maxy - miny < 2048 ? self_bands(s, v, (int)miny, (int)maxy, rows, 2048) : 0;
+        int n = maxy - miny < 2048 && !(s->mip && reads) ? self_bands(s, v, (int)miny, (int)maxy, reads, exact && thi <= GS_MEM_SIZE, ur, rows, 2048) : 0;
         static int bandlog = -1;
         if (bandlog < 0) bandlog = getenv("PS2_GSVK_BANDLOG") != NULL;
-        if (bandlog) LOG("gsvk: self sprite rows %d-%d in %d bands", (int)miny, (int)maxy, n);
+        if (bandlog) {
+            extern u64 g_gs_frame;
+            u32 ser = 0;
+            for (int i = 0; i < n; i++) if (rows[3 * i + 2]) ser += rows[3 * i + 1] - rows[3 * i] + 1;
+            LOG("gsvk: @%llu self sprite x %d-%d rows %d-%d in %d bands, %u rows serial: frame %#x/%u/%#x z %#x/%#x used %d, tex %#x/%u/%#x tw %u th %u wrap %d,%d mmag %d fst %d abe %d, "
+                "v0 %d,%d uv %u,%u st %g,%g v1 %d,%d uv %u,%u st %g,%g q %g", (unsigned long long)g_gs_frame, (int)minx, (int)maxx, (int)miny, (int)maxy, n, n ? ser : (u32)(maxy - miny + 1), s->fbp, s->fbw, s->fpsm, s->zbp, s->zpsm, zu,
+                s->tbp, s->tbw, s->tpsm, s->tw, s->th, s->wms, s->wmt, s->mmag, s->fst, s->abe, (int)v[0].x - s->ofx, (int)v[0].y - s->ofy, v[0].u, v[0].v, v[0].s, v[0].t,
+                (int)v[1].x - s->ofx, (int)v[1].y - s->ofy, v[1].u, v[1].v, v[1].s, v[1].t, v[1].q);
+        }
         gsvk_draw_rows(su, pr, rows, n);
         return 1;
+    }
+    if (reads && kind == 2 && exact && thi <= GS_MEM_SIZE && !(zu && ranges_meet(tlo, thi, zlo, zhi))) {
+        static int nowave = -1;         /* PS2_GSVK_NOWAVE=1: serially, as before (comparison) */
+        if (nowave < 0) nowave = getenv("PS2_GSVK_NOWAVE") != NULL;
+        const int p0[2] = { (int)minx, (int)miny }, p1[2] = { (int)maxx, (int)maxy };
+        if (!nowave && waves_ok(s, v, p0, p1, ur)) { gsvk_draw_waves(su, pr); return 1; }
     }
     gsvk_draw(su, pr, key, wlo, whi, tlo, thi);
     return 1;

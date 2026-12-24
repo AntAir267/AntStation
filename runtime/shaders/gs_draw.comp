@@ -13,6 +13,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(std430, set = 0, binding = 3) readonly buffer Setups { uint su[]; };   /* 64 words each */
 layout(std430, set = 0, binding = 4) readonly buffer Prims { uint pr[]; };    /* 48 words each */
+layout(std430, set = 0, binding = 6) readonly buffer Bins { uint bins[]; };   /* tile heads (x | y << 16, list, length), then the lists */
 layout(push_constant) uniform PC { uint first, count, x0, y0, w, h, serial, gxo, gyo; } pc;
 
 /* setup fields (gs_vk.c fills them from gs_raster.c's Setup) */
@@ -74,7 +75,10 @@ layout(push_constant) uniform PC { uint first, count, x0, y0, w, h, serial, gxo,
 #define AEM 55u
 #define FOGCOL 56u
 #define SCANMSK 57u
+#define MIP 48u
 #define MMAG 58u
+#define LODSET 59u            /* LCM 1, MXL 3, MMIN 3, L 2, K 12 (signed, in 1/16) */
+#define LEVELS 60u            /* levels 1-6: 14 bits of base, 6 of width */
 
 /* ddiv (gs_math.glsl): a / b correctly rounded [verified: an off-by-one-ulp quotient put texel
    boundaries one texel over in TXR0's 4-bit sprites, gsvk check at VBLANK 187 and 633] */
@@ -97,11 +101,21 @@ int wrap_coord(int v, int size, uint mode, uint mn, uint mx) {
     return int((uint(v) & mn) | mx);
 }
 
+/* the mip level being sampled: where it is, its size, and how far its clamp region is shifted */
+uint lv_tbp, lv_tbw, lv_tw, lv_th, lv_n;
+void set_level(uint sb, uint n) {
+    lv_n = n;
+    if (n == 0u) { lv_tbp = S(TBP); lv_tbw = S(TBW); lv_tw = S(TW); lv_th = S(TH); return; }
+    uint at = (n - 1u) * 20u, i = at / 32u, sh = at % 32u, v = S(LEVELS + i) >> sh;
+    if (sh > 12u) v |= S(LEVELS + i + 1u) << (32u - sh);
+    lv_tbp = v & 0x3fffu; lv_tbw = (v >> 14) & 0x3fu;
+    lv_tw = S(TW) > n ? S(TW) - n : 0u; lv_th = S(TH) > n ? S(TH) - n : 0u;
+}
 uint fetch(uint sb, int x, int y) {
-    x = wrap_coord(x, 1 << S(TW), S(WMS), S(MINU), S(MAXU));
-    y = wrap_coord(y, 1 << S(TH), S(WMT), S(MINV), S(MAXV));
+    x = wrap_coord(x, 1 << lv_tw, S(WMS), S(MINU) >> lv_n, S(MAXU) >> lv_n);
+    y = wrap_coord(y, 1 << lv_th, S(WMT), S(MINV) >> lv_n, S(MAXV) >> lv_n);
     uint tpsm = S(TPSM), cpsm = S(CPSM);
-    uint raw = read_pixel(tpsm, S(TBP), S(TBW), uint(x), uint(y));
+    uint raw = read_pixel(tpsm, lv_tbp, lv_tbw, uint(x), uint(y));
     bool c32 = cpsm == PSMCT32 || cpsm == PSMCT24;
     switch (tpsm) {
     case PSMCT32: case PSMZ32: return raw;
@@ -132,6 +146,60 @@ uint sample_with(uint sb, double u, double v, bool bilinear) {
         precise double top = a + (b - a) * fx;
         precise double bottom = c + (d - c) * fx;
         precise double r = top + (bottom - top) * fy + 0.5LF;
+        outc |= uint(r < 0.0LF ? 0.0LF : r > 255.0LF ? 255.0LF : r) << ch;
+    }
+    return outc;
+}
+
+/* gs_raster.c gs_log2, step for step */
+double gs_log2(double x) {
+    const double c[12] = double[12](0.043478260869565216LF, 0.047619047619047616LF, 0.05263157894736842LF, 0.058823529411764705LF, 0.06666666666666667LF, 0.07692307692307693LF, 0.09090909090909091LF, 0.1111111111111111LF, 0.14285714285714285LF, 0.2LF, 0.3333333333333333LF, 1.0LF);
+    if (!(x < 1.7e308LF)) return 1024.0LF;
+    uvec2 w = unpackDouble2x32(x);
+    int e = int((w.y >> 20) & 0x7ffu);
+    if (e == 0) { w = unpackDouble2x32(x * 18014398509481984.0LF); e = int((w.y >> 20) & 0x7ffu) - 54; }   /* tiny: scaled by 2^54 */
+    e -= 1023;
+    double m = packDouble2x32(uvec2(w.x, (w.y & 0xfffffu) | 0x3ff00000u));
+    if (m > 1.4142135623730951LF) { m = m * 0.5LF; e++; }
+    precise double a = m - 1.0LF, b = m + 1.0LF;
+    precise double f = ddiv(a, b), s = f * f, p = c[0];
+    for (int i = 1; i < 12; i++) p = p * s + c[i];
+    precise double q = p * f, t = q * 2.8853900817779268LF, o = double(e) + t;
+    return o;
+}
+uint sample_level(uint sb, uint n, double u, double v, double nu, double nv, bool linear) {
+    set_level(sb, n);
+    if (n != 0u) {
+        if (S(FST) != 0u) { double k = 1.0LF / double(1u << n); u = u * k; v = v * k; }   /* a power of two: exact */
+        else { u = nu * double(1 << lv_tw); v = nv * double(1 << lv_th); }
+    }
+    return sample_with(sb, u, v, linear);
+}
+/* gs_raster.c pick_level and sample_mip */
+uint sample_mip(uint sb, double u, double v, double nu, double nv, double q) {
+    uint o = S(LODSET), mxl = (o >> 1) & 7u, mmin = (o >> 4) & 7u, level = 0u;
+    double k = double(int(o << 11) >> 20) * 0.0625LF, lod = k, frac = 0.0LF;
+    if ((o & 1u) == 0u) { precise double l = gs_log2(ddiv(1.0LF, abs(q))) * double(1u << ((o >> 7) & 3u)) + k; lod = l; }
+    bool linear;
+    if (!(lod > 0.0LF)) linear = S(MMAG) != 0u;
+    else if (mmin < 2u) linear = (mmin & 1u) != 0u;
+    else {
+        linear = mmin >= 4u;
+        if (mxl != 0u) {
+            if ((mmin & 1u) == 0u) { precise double h = lod + 0.5LF; double l = floor(h); level = l < double(mxl) ? uint(l) : mxl; }
+            else {
+                double whole = floor(lod);
+                if (whole >= double(mxl)) level = mxl;
+                else { level = uint(whole); precise double f = lod - whole; frac = f; }
+            }
+        }
+    }
+    uint c = sample_level(sb, level, u, v, nu, nv, linear);
+    if (!(frac > 0.0LF)) return c;
+    uint d = sample_level(sb, level + 1u, u, v, nu, nv, linear), outc = 0u;
+    for (uint ch = 0u; ch < 32u; ch += 8u) {
+        double x = double((c >> ch) & 0xffu), y = double((d >> ch) & 0xffu);
+        precise double r = x + (y - x) * frac + 0.5LF;
         outc |= uint(r < 0.0LF ? 0.0LF : r > 255.0LF ? 255.0LF : r) << ch;
     }
     return outc;
@@ -185,7 +253,9 @@ void shade(uint sb, int x, int y, Attr at) {
             precise double vv = nv * double(1 << S(TH));
             u = uu; v = vv;
         }
-        uint t = sample_with(sb, u, v, S(MMAG) != 0u);
+        uint t;
+        if (S(MIP) != 0u) t = sample_mip(sb, u, v, nu, nv, q);
+        else { set_level(sb, 0u); t = sample_with(sb, u, v, S(MMAG) != 0u); }
         int tr = int(t & 0xffu), tg = int((t >> 8) & 0xffu), tb = int((t >> 16) & 0xffu), ta = int(t >> 24);
         uint tfx = S(TFX); bool tcc = S(TCC) != 0u;
         if (tfx == 0u) { r = clamp255((tr * r) >> 7); g = clamp255((tg * g) >> 7); b = clamp255((tb * b) >> 7); a = tcc ? clamp255((ta * a) >> 7) : a; }
@@ -330,15 +400,22 @@ void sprite(uint p, uint sb, int x, int y) {
     shade(sb, x, y, t);
 }
 
+void draw_prim(uint p, int x, int y) {
+    if (x < int(pr[p + 2u]) || x > int(pr[p + 3u]) || y < int(pr[p + 4u]) || y > int(pr[p + 5u])) return;
+    uint sb = pr[p + 1u] * 64u;
+    uint kind = pr[p];
+    if (kind == 2u) triangle(p, sb, x, y);
+    else if (kind == 3u) sprite(p, sb, x, y);
+}
 void draw_pixel(int x, int y) {
-    for (uint i = 0u; i < pc.count; i++) {
-        uint p = (pc.first + i) * 48u;
-        if (x < int(pr[p + 2u]) || x > int(pr[p + 3u]) || y < int(pr[p + 4u]) || y > int(pr[p + 5u])) continue;
-        uint sb = pr[p + 1u] * 64u;
-        uint kind = pr[p];
-        if (kind == 2u) triangle(p, sb, x, y);
-        else if (kind == 3u) sprite(p, sb, x, y);
-    }
+    for (uint i = 0u; i < pc.count; i++) draw_prim((pc.first + i) * 48u, x, y);
+}
+/* serial bit 2: a tiled batch (gs_vk.c put_tiles): one workgroup a tile, its own list of primitives */
+void draw_tile() {
+    uint head = pc.count + ((pc.serial & 2u) != 0u ? pc.gxo : gl_WorkGroupID.x) * 3u;
+    uint t = bins[head], list = bins[head + 1u], n = bins[head + 2u];
+    int x = int((t & 0xffffu) * 8u + gl_LocalInvocationID.x), y = int((t >> 16) * 8u + gl_LocalInvocationID.y);
+    for (uint i = 0u; i < n; i++) draw_prim((pc.first + bins[list + i]) * 48u, x, y);
 }
 
 /* serial: a draw that reads its own output as a texture runs in one invocation, rows top to
@@ -346,7 +423,20 @@ void draw_pixel(int x, int y) {
 /* serial bit 1 (test switch PS2_GSVK_REVERSE=1): the draw runs one workgroup per dispatch, group
    (gxo, gyo), the last group first, with barriers between, so a result that leans on the order
    groups happen to run in shows up in check mode */
+/* serial bit 8: a triangle that reads its own output, as a wavefront of 8x8 tiles (gs_vk.c gsvk_draw_waves): this
+   dispatch is the tiles with tx + ty = gyo, from tx = gxo on. Inside a tile the same rule holds for pixels: those with
+   the same x + y run together, the sums in rising order */
+void draw_wave() {
+    uint tx = pc.gxo + gl_WorkGroupID.x, ty = pc.gyo - tx, lx = gl_LocalInvocationID.x, ly = gl_LocalInvocationID.y;
+    for (uint s = 0u; s < 15u; s++) {
+        if (lx + ly == s) draw_pixel(int(tx * 8u + lx), int(ty * 8u + ly));
+        memoryBarrierBuffer();
+        barrier();
+    }
+}
 void main() {
+    if ((pc.serial & 8u) != 0u) { draw_wave(); return; }
+    if ((pc.serial & 4u) != 0u) { draw_tile(); return; }
     uint lx = gl_GlobalInvocationID.x, ly = gl_GlobalInvocationID.y;
     if ((pc.serial & 2u) != 0u) {
         lx = pc.gxo * gl_WorkGroupSize.x + gl_LocalInvocationID.x;

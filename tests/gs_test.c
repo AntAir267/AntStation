@@ -34,6 +34,8 @@ void vu1_trace_arm(u64 prog, u32 entry) { (void)prog; (void)entry; }
 int g_gsvk;
 void gsvk_init(void) {}
 void gsvk_sync(void) {}
+void gsvk_vblank(int n, u32 r[2][2]) { (void)n; (void)r; }
+u64 g_gsvk_cpu_why[6]; double g_gsvk_display;
 void gsvk_upload(void) {}
 int gsvk_check_each(void) { return 0; }
 const u8 *gsvk_gpu_mem(void) { return 0; }

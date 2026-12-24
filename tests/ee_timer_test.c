@@ -1,4 +1,4 @@
-/* EE timers (runtime/hw.c): counts, flags, compare and overflow interrupts, the next one's time.
+/* EE timers (runtime/hw.c): counts, flags, compare and overflow interrupts, the next one's time; PATH3 in GIF_STAT.
    Build: make -f tests/ee_sys.mk check */
 #include "../runtime/hw.c"
 static int fails, checks;
@@ -61,6 +61,15 @@ int main(void) {
     const u64 days = 4ull * 86400 * 1000000 + 123457;
     now += days;
     CHECK(hw_read32(T(3)) == (u32)((unsigned __int128)days * 147456000 / 1000000 & 0xffff), "after four days: %u", hw_read32(T(3)));
+    /* PATH3 in GIF_STAT: seen running at least once after each transfer, however late the first look */
+#define P3 (hw_read32(0x10003020u) >> 10 & 3)
+    CHECK(P3 == 0, "PATH3 busy before any transfer");
+    hw_path3_sent(16); now += 5000;
+    CHECK(P3 == 3, "a late first look misses PATH3"); CHECK(P3 == 0, "PATH3 still busy after its time");
+    hw_path3_sent(295 * 50);                                /* 100 us on the bus */
+    now += 99; CHECK(P3 == 3, "busy at 99 us"); now += 2; CHECK(P3 == 0, "over at 101 us");
+    hw_path3_sent(295 * 50); { int n = 0; while (P3 && n < 1000) n++; CHECK(n == 64, "a clock that stands still: %d reads", n); }
+    hw_path3_sent(0); CHECK(P3 == 0, "nothing sent, but busy");
     printf("EE timers: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

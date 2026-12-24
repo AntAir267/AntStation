@@ -1,6 +1,6 @@
 /* Checks translated VU programs (gen/vu_progs.c from tools/vuc.py) against the interpreter:
-   each program, from each of its entries, on random VU states; registers, flags, data memory
-   and the XGKICK sequence must match exactly.
+   each program, from each of its entries, on random VU states; registers, flags, data memory,
+   the XGKICK sequence and the cycle count must match exactly.
      vu_prog_check DUMPDIR [TRIALS]      (DUMPDIR from `vuc.py ELF --dump DUMPDIR`)
    Build: clang -I runtime tests/vu_prog_check.c runtime/vu1.c <game>/gen/vu_progs.c -lm
    vu_prog_check --state FILE: replay a lockstep difference (final states; -DVU_TRACE adds a per-pair
@@ -115,7 +115,7 @@ int main(int argc, char **argv) {
     vu_init();
     VU *v = &g_vu[1];
     static Snap a, b, base;
-    char line[1024]; int fails = 0, runs = 0;
+    char line[1024]; int fails = 0, runs = 0, runaways = 0;
     while (fgets(line, sizeof line, f)) {
         int k; char name[64]; unsigned start; int off;
         if (sscanf(line, "%d %63s %x%n", &k, name, &start, &off) < 3) continue;
@@ -131,14 +131,19 @@ int main(int argc, char **argv) {
             for (int t = 0; t < trials; t++) {
                 for (int i = 1; i < 32; i++) for (int j = 0; j < 4; j++) v->vf[i].f[j] = rf();
                 for (int j = 0; j < 4; j++) v->acc.f[j] = rf();
-                for (int i = 1; i < 16; i++) v->vi[i] = (u16)(rnd() & 0x3ff);
+                for (int i = 1; i < 16; i++) v->vi[i] = (u16)(rnd() & (t & 1 ? 15 : 0x3ff));      /* odd trials: small counts, so loops end */
                 v->q = rf(); v->p = rf(); v->i = rf(); v->status = v->mac = v->clip = 0;
                 v->top = (u32)(rnd() & 0x3ff); v->itop = (u32)(rnd() & 0x3ff);
-                for (int i = 0; i < 4096; i++) { float x = rf(); memcpy(v->data + i * 4, &x, 4); }
+                for (int i = 0; i < 4096; i++) {
+                    float x = rf(); u32 n = (u32)rnd() & 15;
+                    memcpy(v->data + i * 4, &x, 4);
+                    if ((t & 1) && (rnd() & 3)) memcpy(v->data + i * 4, &n, 4);
+                }
                 kick_hash = 0; kicks = 0;
                 snap(&base);
                 Run r;
                 vu_run_begin(&r, v); vu_interp_from(&r, e, (e + 8) & 0x3fff, 0); vu_run_end(&r, v);
+                const u32 cycles = r.t; const int runaway = r.steps > 4000000;
                 snap(&a);
                 *v = base.v; memcpy(v->data, base.data, 16384); kick_hash = 0; kicks = 0;
                 vu_run_begin(&r, v);
@@ -147,7 +152,12 @@ int main(int argc, char **argv) {
                 snap(&b);
                 char why[96] = "";
                 runs++;
-                const int differs = handled && differ(&a, &b, why);
+                int differs = handled && !runaway && differ(&a, &b, why);
+                if (handled && runaway) {        /* a loop random registers never end: each side gives up after 4M pairs, a
+                                                    scheduled program at the loop's next turn, so only that both ran away counts */
+                    runaways++;
+                    if (r.t < 4000000) { differs = 1; snprintf(why, sizeof why, "the interpreter runs away, this ends at cycle %u", r.t); }
+                } else if (handled && !differs && r.t != cycles) { differs = 1; snprintf(why, sizeof why, "cycles %u vs %u", cycles, r.t); }
                 if (!handled || differs) {
                     bad++;
                     if (fails++ < 20) {
@@ -174,6 +184,6 @@ int main(int argc, char **argv) {
         printf("%s: %d runs match, %d differ\n", name, ok, bad);
     }
     if (!runs) printf("nothing was run: no programs, entries or trials\n");
-    printf("%s: %d runs, %d differ\n", fails || !runs ? "FAIL" : "PASS", runs, fails);
+    printf("%s: %d runs, %d differ (%d never ended and weren't compared)\n", fails || !runs ? "FAIL" : "PASS", runs, fails, runaways);
     return fails || !runs;
 }

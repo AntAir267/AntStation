@@ -30,6 +30,13 @@ double rem_exact(double a, double b, double q) {
 
 double ddiv(double a, double b) {
     if (a == 0.0LF) return a / b;
+    /* past 2^+-120 a float can't hold b or its reciprocal (Q interpolated from tiny ones gets there): scale both by the
+       power of two that brings b into 1..2, exact */
+    if (b != 0.0LF && (abs(b) >= 1.329227995784916e36LF || abs(b) <= 7.52316384526264e-37LF)) {
+        int64_t be = (doubleBitsToInt64(b) >> 52) & 0x7ffl;
+        double k = int64BitsToDouble((2046l - be) << 52);
+        a = a * k; b = b * k;
+    }
     precise double y = double(1.0f / float(b));
     for (int i = 0; i < 3; i++) {
         precise double e = 1.0LF - b * y;

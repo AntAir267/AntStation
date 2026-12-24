@@ -45,7 +45,9 @@ typedef struct Run {
     /* XGKICK: the GIF starts reading one pair later, so a store in the next pair is still in the packet (ps2-native-recomp ae0af58, NOTICE) */
     int kick; u32 kick_at;
 } Run;
-static inline void vu_kick(VU *v, u32 qw) { extern u64 g_vif_stats[8]; g_vif_stats[7]++; gif_path1(v->data, qw); }
+extern int g_vu1_clock;                 /* vu1.c: timing VU1; then a kick's GIF and GS work is taken out */
+void vu_kick_timed(const u8 *data, u32 qw);
+static inline void vu_kick(VU *v, u32 qw) { extern u64 g_vif_stats[8]; g_vif_stats[7]++; if (g_vu1_clock) vu_kick_timed(v->data, qw); else gif_path1(v->data, qw); }
 
 static inline u32 flags_at(Run *r, const u32 *h, const u32 *ts) {
     for (int k = 1; k <= 8; k++) { u64 i = (r->pair - k) & 7; if (r->pair >= (u64)k && ts[i] + 4 <= r->t) return h[i]; }
@@ -334,7 +336,7 @@ static inline float efu(int op, const float *s, int fsf, float *latency) {
 }
 
 /* returns: 0 go on, 1 branch taken (target in *to) */
-static inline __attribute__((always_inline)) int lower_body(Run *r, u32 w, u32 *to) {
+static inline __attribute__((always_inline)) int lower_body_h(Run *r, u32 w, u32 *to, int hist) {
     VU *v = r->v;
     u32 op = w >> 25;
     int dest = (w >> 21) & 15, it = (w >> 16) & 31, is = (w >> 11) & 31, id = (w >> 6) & 31;
@@ -497,11 +499,12 @@ static inline __attribute__((always_inline)) int lower_body(Run *r, u32 w, u32 *
         }
         default: LOG("VU%d: lower %08x at %04x not handled", v->n, w, r->pc);
     }
-    vi_history(r, wrote_vi, old_vi, exempt_op(w));
+    if (hist) vi_history(r, wrote_vi, old_vi, exempt_op(w));    /* a scheduled program (vuc.py) knows its own */
 #undef SETVI
 #undef QW
     return taken;
 }
+static inline __attribute__((always_inline)) int lower_body(Run *r, u32 w, u32 *to) { return lower_body_h(r, w, to, 1); }
 
 
 /* one instruction pair, as the interpreter runs it; returns 1 when the program ends */
@@ -527,13 +530,13 @@ static inline const VfUse *vf_use_cached(int n, u32 pc, u32 lo, u32 hi) {
 /* tests/vu_prog_check --state: one line per pair, the same for translated and interpreted runs */
 void vu_trace_line(const Run *r, u32 pc, u32 lo, u32 hi);
 #endif
-static inline __attribute__((always_inline)) int vu_pair(Run *r, u32 lo, u32 hi, u32 *pc, u32 *npc, int *ending, u32 mmask, UpFn upf, LwFn lwf) {
+static inline __attribute__((always_inline)) int vu_pair(Run *r, u32 lo, u32 hi, u32 *pc, u32 *npc, int *ending, u32 mmask, UpFn upf, LwFn lwf, const VfUse *use) {
     VU *v = r->v;
 #ifdef VU_TRACE
     vu_trace_line(r, *pc, lo, hi);
 #endif
     r->pc = *pc;
-    const VfUse *use = vf_use_cached(v->n, *pc, lo, hi);
+    if (!use) use = vf_use_cached(v->n, *pc, lo, hi);           /* a translated program knows it: a constant */
     r->t = vu_issue(r, use, r->t + 1);
     vu_retire(r, use);
     q_tick(r);
@@ -569,6 +572,34 @@ static inline __attribute__((always_inline)) int vu_pair(Run *r, u32 lo, u32 hi,
    pairs, else runs to the end (leaving its code through vu_interp_from) */
 typedef struct VuProg { u32 start, size; u64 hash; int (*run)(Run *r, u32 pc); } VuProg;
 void vu_interp_from(Run *r, u32 pc, u32 npc, int ending);
+
+/* ---- Scheduled programs (tools/vuc.py schedule()). A run starts with nothing pending (vu_run_begin), and when
+   each result, flag, Q and P is ready depends only on the pairs run before, so vuc.py follows every
+   path from every entry and writes code per (pair, pipeline state): no ready times are kept. */
+static inline void vu_put(VU *v, const Upper *u) {
+    if (!u->write) return;               /* CLIP and NOP leave the rest unset */
+    float *d = u->acc ? v->acc.f : (u->fd ? v->vf[u->fd].f : NULL);
+    if (d) for (int e = 0; e < 4; e++) if (u->dest & (8 >> e)) d[e] = u->res[e];
+}
+/* the pipeline state where a scheduled program leaves for code it didn't foresee (a computed jump): what is
+   still pending, as cycles from now; ages of the flag writes, newest first, the last being one any read sees */
+typedef struct VuSt { u8 nv, ni, q_rdy, q_due, p_rdy, p_due, nm, nc, vreg; struct { u8 l, c; } vf[96]; struct { u8 r, c; } vi[8]; u8 fa[5], ca[5]; } VuSt;
+/* a run that started at, or jumped (from != to) to, an address its scheduled program has no code for: counted for PS2_GS_STATS (vu1.c) */
+void vu_miss(u64 hash, u32 from, u32 to);
+static __attribute__((noinline, unused)) void vu_leave(Run *r, const VuSt *s, u32 t, long steps, const u32 *m, const u32 *st, const u32 *c, u16 vo) {
+    memset(r->vf_rdy, 0, sizeof r->vf_rdy); memset(r->vi_rdy, 0, sizeof r->vi_rdy);
+    for (int i = 0; i < s->nv; i++) r->vf_rdy[s->vf[i].l >> 2][s->vf[i].l & 3] = t + s->vf[i].c;
+    for (int i = 0; i < s->ni; i++) r->vi_rdy[s->vi[i].r] = t + s->vi[i].c;
+    r->q_rdy = t + s->q_rdy; r->q_due = t + s->q_due; r->p_rdy = t + s->p_rdy; r->p_due = t + s->p_due;
+    r->t = t; r->steps += steps; r->pair = 16; r->clip_now = 0;
+    for (int k = 1; k <= 8; k++) {
+        int i = (16 - k) & 7, a = k <= s->nm ? k - 1 : s->nm - 1, b = k <= s->nc ? k - 1 : s->nc - 1;
+        r->mac_h[i] = a ? m[a] : r->cur_mac; r->stat_h[i] = a ? st[a] : r->cur_stat; r->flag_ts[i] = t - (a == s->nm - 1 ? 8 : s->fa[a]);
+        r->clip_h[i] = b ? c[b] : r->cur_clip; r->clip_ts[i] = t - (b == s->nc - 1 ? 8 : s->ca[b]);
+    }
+    for (int k = 0; k < 4; k++) { r->h_reg[k] = -1; r->h_exempt[k] = 0; }
+    if (s->vreg) { r->h_reg[0] = s->vreg; r->h_old[0] = vo; }
+}
 
 static inline void vu_run_begin(Run *r, VU *v) {
     memset(r, 0, sizeof *r);

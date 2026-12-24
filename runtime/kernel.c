@@ -243,6 +243,8 @@ static void deliver(void) {
             }
             if (at >= 0 && frames == at) {
                 extern u8 g_gs_mem[]; char path[1024]; FILE *f;
+                extern void gsvk_sync(void);
+                gsvk_sync();            /* the GPU GS brings back only the shown picture each VBLANK */
                 snprintf(path, sizeof path, "%s/gsmem.bin", dir);
                 if ((f = fopen(path, "wb"))) { fwrite(g_gs_mem, 1, 4u << 20, f); fclose(f); }
                 snprintf(path, sizeof path, "%s/eeram.bin", dir);
@@ -255,12 +257,16 @@ static void deliver(void) {
         gs_vsync();
         {   /* PS2_GS_STATS: VIF1/VU1 traffic every 300 VBLANKs, beside gs.c's GIF line (vif.c g_vif_stats) */
             static int on = -1; extern u64 g_vif_stats[8];
-            if (on < 0) on = getenv("PS2_GS_STATS") != NULL;
+            extern u64 g_vu1_ns; extern int g_vu1_clock;
+            if (on < 0) g_vu1_clock = on = getenv("PS2_GS_STATS") != NULL;
             if (on && frames % 300 == 0) {
-                LOG("vif1 stats @%ld: words %llu mscal %llu mpg %llu unpack %llu direct %llu | vu1 runs %llu translated %llu interpreted, xgkicks %llu",
+                LOG("vif1 stats @%ld: words %llu mscal %llu mpg %llu unpack %llu direct %llu | vu1 runs %llu translated %llu interpreted, xgkicks %llu; VU1 %.1f ms, %.2f us a run",
                     (long)frames, (unsigned long long)g_vif_stats[0], (unsigned long long)g_vif_stats[1], (unsigned long long)g_vif_stats[2],
                     (unsigned long long)g_vif_stats[3], (unsigned long long)g_vif_stats[4], (unsigned long long)g_vif_stats[5],
-                    (unsigned long long)g_vif_stats[6], (unsigned long long)g_vif_stats[7]);
+                    (unsigned long long)g_vif_stats[6], (unsigned long long)g_vif_stats[7], (double)g_vu1_ns * 1e-6,
+                    (double)g_vu1_ns * 1e-3 / (double)(g_vif_stats[5] + g_vif_stats[6] + 1));
+                { extern void vu_miss_report(void); if (frames % 3000 == 0) vu_miss_report(); }
+                g_vu1_ns = 0;
                 memset(g_vif_stats, 0, sizeof g_vif_stats);
             }
         }

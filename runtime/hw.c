@@ -45,8 +45,10 @@ static void timers_boot(void) {
     memcpy(ee_regs + 0x1010, &mode, 4);
 }
 /* PATH3 looks busy in GIF_STAT for the time its data takes on the bus (2 EE cycles a qword): a game may wait to see it start before
-   it goes on (ps2-native-recomp 65c95dc, NOTICE). Under a clock that stands still while a game polls, 64 reads at one time end it. */
-static u64 p3_until /* EE cycles */, p3_at; static int p3_reads;
+   it goes on (ps2-native-recomp 65c95dc, NOTICE). Under a clock that stands still while a game polls, 64 reads at one time end it.
+   The first look after a transfer always finds it running: the GS work is done on the spot, so on the wall clock the bus time is often
+   over before the game looks, and one that waits to see the start would wait for ever (Thrill Drive 3, 0x1814ff0). */
+static u64 p3_until /* EE cycles */, p3_at; static int p3_reads, p3_unseen;
 /* the clock in EE cycles. A busy time more than a field ahead of it means nothing: the clock went back under it (an older save state
    was loaded) */
 static u64 p3_clock(void) {
@@ -58,13 +60,17 @@ void hw_path3_sent(u32 qwc) {
     const u64 now = p3_clock();
     p3_until = (p3_until > now ? p3_until : now) + qwc * 2u;
     p3_reads = 0;
+    if (qwc) p3_unseen = 1;
 }
 static u32 path3_busy(void) {
+    const u32 busy = 1u << 9 | 3u << 10;                    /* OPH, APATH 3 */
+    const int first = p3_unseen;
+    p3_unseen = 0;
     const u64 now = p3_clock();
     if (now != p3_at) { p3_at = now; p3_reads = 0; }
-    if (now >= p3_until) return 0;
+    if (now >= p3_until) return first ? busy : 0;
     if (p3_reads++ >= 64) { p3_until = 0; return 0; }
-    return 1u << 9 | 3u << 10;                              /* OPH, APATH 3 */
+    return busy;
 }
 static u64 timer_hz(u32 mode) {
     switch (mode & 3) { case 0: return 147456000; case 1: return 9216000; case 2: return 576000; default: return 15734; }

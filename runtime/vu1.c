@@ -11,6 +11,7 @@
    - MAC, status and clip flags become visible 4 pairs after the op that set them.
    Floats have no infinities or NaNs: inputs and results with exponent 255 become +-FLT_MAX;
    denormals flush to zero (MXCSR, set for the whole program). */
+#include <time.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,6 +51,24 @@ __attribute__((weak)) const VuProg vu_progs[] = {{0, 0, 0, 0}};
 __attribute__((weak)) const int vu_nprogs = 0;
 static int cur_prog[2] = {-1, -1}, dirty[2] = {1, 1};
 int g_vu_check, g_vu_interp;            /* --vu-check: lockstep against the interpreter; --vu-interp: interpreter only */
+
+/* runs sent to the pair-by-pair code because tools/vuc.py didn't foresee an address. The report names them in the form
+   VU1_ENTRIES takes; the counts are for the whole session */
+static struct { u64 hash, n; u32 from, to; } misses[64];
+void vu_miss(u64 hash, u32 from, u32 to) {
+    if (!g_vu1_clock) return;
+    int k = 0;
+    while (k < 63 && misses[k].n && (misses[k].hash != hash || misses[k].from != from || misses[k].to != to)) k++;
+    if (k == 63) { misses[k].n++; return; }                      /* the rest, together */
+    misses[k].hash = hash; misses[k].from = from; misses[k].to = to; misses[k].n++;
+}
+void vu_miss_report(void) {
+    for (int k = 0; k < 64; k++) if (misses[k].n) {
+        if (k == 63) LOG("vu1 unscheduled: %llu more runs at other addresses", (unsigned long long)misses[k].n);
+        else LOG("vu1 unscheduled: 0x%016llx: 0x%x, %s, %llu runs so far", (unsigned long long)misses[k].hash, misses[k].to,
+                 misses[k].from == misses[k].to ? "start" : "computed jump", (unsigned long long)misses[k].n);
+    }
+}
 
 static u64 fnv(const u8 *p, u32 n) { u64 h = 1469598103934665603ull; for (u32 i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; } return h; }
 
@@ -111,7 +130,7 @@ void vu_interp_from(Run *r, u32 pc, u32 npc, int ending) {
         static int told;
         if (r->steps >= 4000000 - 48 && !told) LOG("VU%d runaway pc %04x: %08x %08x", v->n, pc, hi, lo);
         if (g_vu1_trace_fp && v->n == 1) vu1_trace_pair(r, pc, lo, hi);
-        if (vu_pair(r, lo, hi, &pc, &npc, &ending, mmask, NULL, NULL)) break;
+        if (vu_pair(r, lo, hi, &pc, &npc, &ending, mmask, NULL, NULL, NULL)) break;
         if (++r->steps > 4000000) {
             LOG("VU%d: program ran 4M pairs without ending", v->n);
             if (!told) {
@@ -154,7 +173,17 @@ u32 g_vu1_entry; u64 g_vu1_prog;                  /* the VU1 program run last: e
 void (*g_vu_cycles_hook)(int n, u64 cycles);
 
 #define CHARGE() do { if (g_vu_cycles_hook) g_vu_cycles_hook(n, r.t); } while (0)
+static void vu_run1(int n, u32 pc);
+u64 g_vu1_ns; int g_vu1_clock;          /* PS2_GS_STATS (kernel.c): host time in VU1 programs, less their XGKICKs' GIF and GS work */
+static u64 ns_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (u64)t.tv_sec * 1000000000ull + (u64)t.tv_nsec; }
+void vu_kick_timed(const u8 *data, u32 qw) { u64 t = ns_now(); gif_path1(data, qw); g_vu1_ns -= ns_now() - t; }
 void vu_run(int n, u32 pc) {
+    if (n != 1 || !g_vu1_clock) { vu_run1(n, pc); return; }
+    u64 t = ns_now();
+    vu_run1(n, pc);
+    g_vu1_ns += ns_now() - t;
+}
+static void vu_run1(int n, u32 pc) {
     if (!g_vu[0].micro) vu_init();
     VU *v = &g_vu[n];
     Run r;
@@ -204,11 +233,12 @@ void vu_run(int n, u32 pc) {
     static u8 data0[16384], data1[16384];
     VU v0 = *v; memcpy(data0, v->data, v->data_size);
     vu_run_begin(&r, v); interp(v, &r, pc); vu_run_end(&r, v);          /* the copy run: not charged */
-    VU vi = *v; memcpy(data1, v->data, v->data_size);
+    VU vi = *v; memcpy(data1, v->data, v->data_size); const u32 ti = r.t;
     *v = v0; memcpy(v->data, data0, v->data_size);
     vu_run_begin(&r, v); if (!vu_progs[k].run(&r, pc & (v->micro_size - 1))) interp(v, &r, r.pc); vu_run_end(&r, v);
     static long checks, bad;
     checks++;
+    if (r.t != ti && bad < 20) { bad++; LOG("VU%d lockstep: program %d entry %04x differs from the interpreter (check %ld): %u cycles (translated) vs %u", n, k, pc, checks, r.t, ti); }
     if (!same_state(v, &vi, v->data, data1, v->data_size)) {
         if (bad++ < 20) { char why[160]; state_diff(v, &vi, v->data, data1, v->data_size, why, sizeof why); LOG("VU%d lockstep: program %d entry %04x differs from the interpreter (check %ld): %s", n, k, pc, checks, why); }
         if (bad == 1) {     /* the first difference's start state, for tests/vu_prog_check --state */

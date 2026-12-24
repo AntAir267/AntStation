@@ -9,6 +9,7 @@
 #define _GNU_SOURCE
 #include <stdarg.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include "iopcore.h"
 #include "iofs.h"
@@ -265,6 +266,16 @@ static void test_restart(void) {
     EQ(iofs_getstat("pfs2:/MC01/nvram/sys.xml", &st), IOFS_ENOENT, "hidden files stay hidden");
     EQ(iofs_getstat("pfs2:/MC01/raw/gamedata.xml", &st), 0, "the written save is there");
     EQ(st.size, 14, "the written save's size");
+    /* a save folder copied elsewhere: the write time is kept, Linux's creation time can't be */
+    char path[4096]; u8 when[8];
+    const struct timespec ts[2] = { { 1100000000, 0 }, { 1000000000, 0 } };     /* read later than written */
+    snprintf(path, sizeof path, "%s/__common/MC01/raw/gamedata.xml", save);
+    EQ(utimensat(AT_FDCWD, path, ts, 0), 0, "set the save's times");
+    iofs_time(1000000000, when);
+    EQ(iofs_getstat("pfs2:/MC01/raw/gamedata.xml", &st), 0, "getstat of the copied save");
+    EQ(memcmp(st.mtime, when, 8), 0, "the write time is kept");
+    EQ(memcmp(st.ctime, when, 8), 0, "the creation time is the write time");
+    EQ(memcmp(st.atime, when, 8), 0, "the access time is the write time");
     iofs_umount("pfs2:");
 }
 

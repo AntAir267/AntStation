@@ -43,7 +43,7 @@ filtering, ...) as options.
 - PS2_GS=soft (default) | vk | check. PS2_GS_VALIDATE=1 adds the Vulkan validation layer.
 - PS2_GS_CHECK_FROM=VBLANK: check mode draws on the CPU only until then (long routes in pieces).
 - PS2_GSVK_FORCE=1 uses the GPU even when the start-up self-test fails (diagnosis).
-- PS2_GSVK_NOBAND=1 (self sprites in one serial piece), PS2_GSVK_BANDLOG=1, PS2_GSVK_TIMELOG=1
+- PS2_GSVK_NOWAVE=1 (self-reading triangles serially, not in waves of tiles), PS2_GSVK_NOBAND=1 (self sprites in one serial piece), PS2_GSVK_BANDLOG=1, PS2_GSVK_TIMELOG=1
   (submission times), PS2_GSVK_SUBMIT_EACH=1 (one command per submission): diagnosis.
 - PS2_GSVK_REVERSE=1: parallel draws run one workgroup per dispatch, the last first, with barriers
   between (tests: shows results that lean on the order groups run in). Slow.
@@ -54,11 +54,16 @@ filtering, ...) as options.
 1. Memory, transfers, copies, CLUT loads, triangles and sprites with every per-pixel feature but
    mipmapping; points, lines and mipmapped draws fall back to the CPU (sync, draw, upload).
    Check mode on TXR0's routes. **(done 2026-12-21; see Findings)**
-2. Speed: bin primitives into tiles (today every pixel of a batch's box tests every primitive's
-   box; F&F's race has ~60,000 primitives and 6-7 million pixels visited per game frame, about 23
-   screens of fill, so binning is a must), fewer syncs, the display circuits on the GPU (no 4 MB download a frame), present straight
-   from GPU memory.
-3. Points, lines, mipmapping (the LOD's log2 needs a formulation both sides compute identically).
+2. Speed. **(done 2026-12-23, except showing the picture straight from GPU memory)** A batch is cut into 8x8
+   tiles, each with its own list of primitives; a sprite reading its own output, or with its Z in its
+   frame, goes in bands of exact pixel rows; a triangle reading its own output only up-left or only down-right of
+   each pixel goes in waves of tiles (tx + ty rising); copies inside one buffer go in runs of rows; CLUT loads take
+   one invocation an entry; every 32 commands go to the GPU while the CPU records on (4 slots, no added
+   delay); a VBLANK brings back only the memory the display circuits read. PS2_GSVK_PROF=N prints where
+   the time goes. PS2_GSVK_NOTILES=1: whole batches (comparison).
+3. Points and lines. Mipmapping is **done 2026-12-23**: the level's log2 is a series of plain adds,
+   multiplies and exact divides that both sides compute alike (gs_log2); the software GS alone keeps the C
+   library's.
 4. vk mode as the fast path in TXR0 and F&F; then the in-game option, then enhancements.
 
 ## Files
@@ -111,6 +116,19 @@ times a frame ("gsvk fills:" counts the runs each one forced): TXR0's tests/gsvk
   1-3 differ on NVIDIA, seed 1 on AMD, and batchread differs on NVIDIA; with it, seeds 1-5 (NVIDIA)
   and 1-3 (AMD) match [verified 2026-12-22]. PS2_GSVK_REVERSE (a workgroup a dispatch, last first)
   didn't change any of these results; it stays as a tool.
+- Texture reach (2026-12-22): a sprite's texture range comes from the texels its own pixels read
+  (prim_reach; triangles since 2026-12-23, from their vertices), not the texture's stated size. Fast and the Furious copies its 640-wide back buffer
+  every frame as ten strips of a texture stated 1024 wide; counting 1024 made it look like an overlap
+  with the frame, and the copy ran as 4,480 serial rows (0.5 frames/s on its title, on an RTX 4070). Now
+  it's one batch. gsvk_test's widecopy and edgeread hold both sides [verified: v0.13.0 fails widecopy; a
+  build one texel short fails edgeread with PS2_GSVK_REVERSE=1, on NVIDIA and AMD; the random test
+  doesn't notice that one].
+- Stage 2 (2026-12-23), TXR0's Quick Race on an integrated Radeon, shared PC, a VBLANK's time: title 708 ms before (on an
+  RTX 3060), 16 after; mid-race 221 and 12. Game frames a second while racing: soft 5.9, vk 10.3; the CPU's
+  own work (VU1) is the limit now. The title's cost was one sprite squashing the screen into its own lower half,
+  row y reading row 2(y - 112): 7 bands instead of 112 rows a pixel at a time.
+- An AMD card (GCN 1) stalled 34 times in two days of these tests and then failed. Test scripts should read the kernel
+  log and stop at the first GPU stall, not work around it.
 - Check mode is mostly CPU work: long routes run in 750-VBLANK pieces (PS2_GS_CHECK_FROM).
 - Two-GPU check for stage 1 (TXR0 Quick Race): AMD (R7 200), all 24 pieces, 0 differences; NVIDIA
   (GTX 1060), VBLANK 620-1500, 0 differences, and with the validation layer, no messages.

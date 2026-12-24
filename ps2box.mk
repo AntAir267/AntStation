@@ -73,7 +73,7 @@ $(O)/rt/gs_vk.o: RTFLAGS += -I$(O)/rt
 # GSVK_SMALL=1: tiny command, primitive, setup and transfer arrays, so check mode fills every one of
 # them many times a frame (a game's fill test); never for play
 ifeq ($(GSVK_SMALL),1)
-$(O)/rt/gs_vk.o: RTFLAGS += -DMAX_CMDS=64u -DMAX_PRIMS=48u -DMAX_SETUPS=6u -DMAX_DATA=4096u -DBATCH_PRIMS=40u
+$(O)/rt/gs_vk.o: RTFLAGS += -DMAX_CMDS=64u -DMAX_PRIMS=48u -DMAX_SETUPS=6u -DMAX_DATA=4096u -DBATCH_PRIMS=40u -DMAX_BINS=600u -DFLUSH_CMDS=6u
 endif
 $(O)/$(BIN): $(GEN_OBJ) $(RT_OBJ) $(GAME_OBJ)
 	$(CC) -g -rdynamic -o $@ $^ $(LIBS)

@@ -21,25 +21,35 @@ int g_gsvk;
 #define VKC(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) fatal("gsvk: %s failed (%d)", #x, (int)r_); } while (0)
 
 enum { K_DRAW, K_WRITE, K_COPY, K_CLUT, K_TEST, K_N };
-enum { B_MEM, B_SWZ, B_CLUT, B_SETUP, B_PRIM, B_DATA, B_STAGE, B_N };
+enum { B_MEM, B_SWZ, B_CLUT, B_SETUP, B_PRIM, B_DATA, B_BINS, B_STAGE, B_N };
 
 #ifndef MAX_SETUPS                         /* smaller in the tests' fill build (GSVK_SMALL) */
 #define MAX_SETUPS 8192u
 #endif
 #ifndef MAX_PRIMS                         /* smaller in the tests' fill build (GSVK_SMALL) */
-#define MAX_PRIMS 65536u
+#define MAX_PRIMS 16384u
 #endif
 #ifndef MAX_DATA                         /* smaller in the tests' fill build (GSVK_SMALL) */
-#define MAX_DATA (4u << 20)             /* transfer pixels per run */
+#define MAX_DATA (1u << 20)             /* transfer pixels per run */
 #endif
 #ifndef MAX_CMDS                         /* smaller in the tests' fill build (GSVK_SMALL) */
 #define MAX_CMDS 32768u
 #endif
 #define SUBMIT_WORK (64ull << 20)       /* pixel x primitive tests per submission */
+#define WAVES_CMD 16u                   /* waves of tiles a command (gsvk_draw_waves) */
+#define DISPATCH_COST 16384u           /* PS2_GSVK_REVERSE: a dispatch and its barrier, in the same measure as SUBMIT_WORK */
 #define SERIAL_COST 256u               /* a serial pixel costs about this many parallel ones */
-#ifndef BATCH_PRIMS
-#define BATCH_PRIMS 1024u              /* primitives per draw batch (one dispatch) */
+#ifndef MAX_BINS                         /* smaller in the tests' fill build (GSVK_SMALL) */
+#define MAX_BINS (1u << 20)             /* words of tile lists per run */
 #endif
+#ifndef BATCH_PRIMS
+#define BATCH_PRIMS 16384u             /* primitives per draw batch */
+#endif
+#ifndef WHOLE_PRIMS                      /* smaller in a test build, with a small MAX_BINS */
+#define WHOLE_PRIMS 1024u              /* primitives per dispatch of a batch drawn without tiles */
+#endif
+#define CLOSE_CMDS ((BATCH_PRIMS + WHOLE_PRIMS - 1) / WHOLE_PRIMS)   /* the most commands closing a batch adds */
+_Static_assert(MAX_CMDS >= 2 * CLOSE_CMDS, "closing a batch must fit beside draw_pieces' half of the commands");
 
 typedef struct Buf { VkBuffer b; VkDeviceMemory m; void *map; VkDeviceSize size; } Buf;
 typedef struct Cmd { u32 kind, pc[16], npc, gx, gy; } Cmd;
@@ -61,8 +71,11 @@ static VkDescriptorSet ds;
 static VkPipeline pipes[K_N];
 
 static Cmd *cmds; static u32 ncmds;
+static int prof = -1; static double ts_ns;   /* PS2_GSVK_PROF */
 static u64 n_gpu_draws, n_uploads;     /* draws the GPU took; uploads after the CPU drew (tests) */
-static u32 nsetups, nprims, ndata;
+static u32 nsetups, nprims, ndata, nbins;
+typedef struct PInfo { int X[3], Y[3]; u16 x0, x1, y0, y1; u8 tri; } PInfo;   /* what binning needs of a primitive */
+static PInfo *pinfo;
 static u32 last_setup[64]; static int have_last_setup;
 
 /* the open draw batch */
@@ -79,12 +92,20 @@ static u32 memtype(u32 bits, VkMemoryPropertyFlags want) {
     fatal("gsvk: no memory type %#x", (unsigned)want);
 }
 
+/* memory the CPU reads back: cached, or each read goes over the bus on its own */
+#define CACHED (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+static int has_cached(u32 bits) {
+    for (u32 i = 0; i < memprops.memoryTypeCount; i++)
+        if ((bits >> i & 1) && (memprops.memoryTypes[i].propertyFlags & CACHED) == CACHED) return 1;
+    return 0;
+}
+/* host: 0 the GPU's own, 1 the CPU writes it, 2 the CPU reads it */
 static void make_buf(Buf *b, VkDeviceSize size, VkBufferUsageFlags use, int host) {
     VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = use };
     VKC(vkCreateBuffer(dev, &bi, NULL, &b->b));
     VkMemoryRequirements mr; vkGetBufferMemoryRequirements(dev, b->b, &mr);
     VkMemoryAllocateInfo ma = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size,
-        .memoryTypeIndex = memtype(mr.memoryTypeBits, host ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+        .memoryTypeIndex = memtype(mr.memoryTypeBits, host == 2 && has_cached(mr.memoryTypeBits) ? CACHED : host ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
                                                            : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };
     VKC(vkAllocateMemory(dev, &ma, NULL, &b->m));
     VKC(vkBindBufferMemory(dev, b->b, b->m, 0));
@@ -104,16 +125,44 @@ static VkPipeline make_pipe(const u32 *code, size_t bytes) {
 }
 
 /* one-off GPU work outside a run: record into cb, submit, wait */
+/* ---- Slots. The CPU records a frame while the GPU draws what's already recorded: every FLUSH_CMDS
+   commands go off as a run of their own, without waiting. Each run owns a slot (its command buffer,
+   its fence, and the arrays its shaders read), and the next one is recorded into the next slot, waiting
+   only if the GPU still has it. Runs reach one queue in order, and each starts with a barrier on all
+   that came before, so they are as ordered as one long run. A sync waits for the last. */
+#define SLOTS 4
+#define PROF_Q 8192u
+#ifndef FLUSH_CMDS
+#define FLUSH_CMDS 32u
+#endif
+static struct Slot { Buf b[4]; VkCommandBuffer cb; VkFence fence; VkDescriptorSet ds; VkQueryPool q; u32 nq; u8 qkind[PROF_Q]; int busy; } slots[SLOTS], *cur = slots;
+static void prof_collect(struct Slot *s, double waited);
+static double tl_now(void);
+static void use_slot(struct Slot *s) {
+    if (s->busy) {
+        double t0 = tl_now();
+        VKC(vkWaitForFences(dev, 1, &s->fence, VK_TRUE, ~0ull));
+        s->busy = 0;
+        prof_collect(s, tl_now() - t0);
+    }
+    cur = s; cb = s->cb; fence = s->fence; ds = s->ds;
+    for (int i = 0; i < 4; i++) bufs[B_SETUP + i] = s->b[i];
+}
+static void barrier_all(void);
 static void begin(void) {
     VKC(vkResetFences(dev, 1, &fence));
     VKC(vkResetCommandBuffer(cb, 0));
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     VKC(vkBeginCommandBuffer(cb, &bi));
+    barrier_all();                      /* after everything submitted before it */
 }
-static void end_wait(void) {
+static void end_submit(void) {
     VKC(vkEndCommandBuffer(cb));
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
     VKC(vkQueueSubmit(queue, 1, &si, fence));
+}
+static void end_wait(void) {
+    end_submit();
     VKC(vkWaitForFences(dev, 1, &fence, VK_TRUE, ~0ull));
 }
 /* transfer results (download copies) or shader results (self-test) -> the CPU reading the mapped
@@ -238,9 +287,7 @@ static int init_vulkan(void) {
     VkCommandPoolCreateInfo pci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = qfam };
     VKC(vkCreateCommandPool(dev, &pci, NULL, &pool));
     VkCommandBufferAllocateInfo ai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
-    VKC(vkAllocateCommandBuffers(dev, &ai, &cb));
     VkFenceCreateInfo fi = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-    VKC(vkCreateFence(dev, &fi, NULL, &fence));
 
     VkBufferUsageFlags sto = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     size_t swz_bytes;
@@ -249,36 +296,48 @@ static int init_vulkan(void) {
     make_buf(&bufs[B_SWZ], swz_bytes, sto, 1);
     memcpy(bufs[B_SWZ].map, swz, swz_bytes);
     make_buf(&bufs[B_CLUT], sizeof g_gs.clut, sto, 0);
-    make_buf(&bufs[B_SETUP], MAX_SETUPS * 256u, sto, 1);
-    make_buf(&bufs[B_PRIM], MAX_PRIMS * 192u, sto, 1);
-    make_buf(&bufs[B_DATA], (MAX_DATA > 8192u * 12u ? MAX_DATA : 8192u * 12u) * 4u, sto, 1);   /* also the self-test's 8192 cases */
-    make_buf(&bufs[B_STAGE], GS_MEM_SIZE + sizeof g_gs.clut, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1);
+    for (int i = 0; i < SLOTS; i++) {
+        struct Slot *s = &slots[i];
+        VKC(vkAllocateCommandBuffers(dev, &ai, &s->cb));
+        VKC(vkCreateFence(dev, &fi, NULL, &s->fence));
+        make_buf(&s->b[0], MAX_SETUPS * 256u, sto, 1);
+        make_buf(&s->b[1], MAX_PRIMS * 192u, sto, 1);
+        make_buf(&s->b[2], (MAX_DATA > 8192u * 12u ? MAX_DATA : 8192u * 12u) * 4u, sto, 1);   /* also the self-test's 8192 cases */
+        make_buf(&s->b[3], MAX_BINS * 4u, sto, 1);
+    }
+    make_buf(&bufs[B_STAGE], GS_MEM_SIZE + sizeof g_gs.clut, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 2);
 
-    VkDescriptorSetLayoutBinding lb[6];
-    for (u32 i = 0; i < 6; i++) lb[i] = (VkDescriptorSetLayoutBinding){ i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL };
-    VkDescriptorSetLayoutCreateInfo dli = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 6, .pBindings = lb };
+    VkDescriptorSetLayoutBinding lb[7];
+    for (u32 i = 0; i < 7; i++) lb[i] = (VkDescriptorSetLayoutBinding){ i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL };
+    VkDescriptorSetLayoutCreateInfo dli = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 7, .pBindings = lb };
     VKC(vkCreateDescriptorSetLayout(dev, &dli, NULL, &dsl));
     VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 64 };
     VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr };
     VKC(vkCreatePipelineLayout(dev, &pli, NULL, &pl));
-    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6 };
-    VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &ps };
+    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 7 * SLOTS };
+    VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = SLOTS, .poolSizeCount = 1, .pPoolSizes = &ps };
     VKC(vkCreateDescriptorPool(dev, &dpi, NULL, &dpool));
     VkDescriptorSetAllocateInfo dai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dpool, .descriptorSetCount = 1, .pSetLayouts = &dsl };
-    VKC(vkAllocateDescriptorSets(dev, &dai, &ds));
-    VkDescriptorBufferInfo dbi[6]; VkWriteDescriptorSet w[6];
-    for (u32 i = 0; i < 6; i++) {
+    for (int k = 0; k < SLOTS; k++) {
+    VKC(vkAllocateDescriptorSets(dev, &dai, &slots[k].ds));
+    use_slot(&slots[k]);
+    VkDescriptorBufferInfo dbi[7]; VkWriteDescriptorSet w[7];
+    for (u32 i = 0; i < 7; i++) {
         dbi[i] = (VkDescriptorBufferInfo){ bufs[i].b, 0, VK_WHOLE_SIZE };
         w[i] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = i, .descriptorCount = 1,
             .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &dbi[i] };
     }
-    vkUpdateDescriptorSets(dev, 6, w, 0, NULL);
+    vkUpdateDescriptorSets(dev, 7, w, 0, NULL);
+    }
+    use_slot(&slots[0]);
     pipes[K_DRAW] = make_pipe(spv_gs_draw, sizeof spv_gs_draw);
     pipes[K_WRITE] = make_pipe(spv_gs_write, sizeof spv_gs_write);
     pipes[K_COPY] = make_pipe(spv_gs_copy, sizeof spv_gs_copy);
     pipes[K_CLUT] = make_pipe(spv_gs_clut, sizeof spv_gs_clut);
     pipes[K_TEST] = make_pipe(spv_gs_selftest, sizeof spv_gs_selftest);
     cmds = calloc(MAX_CMDS, sizeof *cmds);
+    pinfo = calloc(MAX_PRIMS, sizeof *pinfo);
+    if (!pinfo) return 0;
     if (!cmds) fatal("gsvk: out of memory");
     return 1;
 }
@@ -294,15 +353,23 @@ void gsvk_init(void) {
         const char *e = getenv("PS2_GS");
         want = !e ? 0 : !strcmp(e, "vk") ? 1 : !strcmp(e, "check") ? 2 : 0;
         const char *f = getenv("PS2_GS_CHECK_FROM");
-        from = want == 2 && f ? atol(f) : 0;
+        from = want && f ? atol(f) : 0;
     }
-    if (want == 2 && (long)g_gs_frame < from) return;
+    if (want && (long)g_gs_frame < from) return;
     done = 1;
     if (!want) return;
     if (!init_vulkan()) return;
     if (!selftest() && !getenv("PS2_GSVK_FORCE")) {
         LOG("gsvk: this GPU's double arithmetic isn't exact enough; the software GS draws (PS2_GSVK_FORCE=1 to use it anyway)");
         return;
+    }
+    {   /* PS2_GSVK_PROF */
+        const char *e = getenv("PS2_GSVK_PROF");
+        prof = e ? atoi(e) : 0;
+        VkPhysicalDeviceProperties p; vkGetPhysicalDeviceProperties(phys, &p); ts_ns = p.limits.timestampPeriod;
+        VkQueryPoolCreateInfo qi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 8192 };
+        if (prof > 0 && !p.limits.timestampComputeAndGraphics) { LOG("gsvk: no GPU timestamps here"); prof = 0; }
+        for (int i = 0; i < SLOTS && prof > 0; i++) VKC(vkCreateQueryPool(dev, &qi, NULL, &slots[i].q));
     }
     g_gsvk = want;
     gsvk_upload();
@@ -314,17 +381,18 @@ static void run_cmds(int download);
 
 /* Room. Every recording call reserves what it will add (commands, primitives, setups, transfer
    words) BEFORE it adds anything, running what's recorded when it doesn't fit: a run resets all four
-   arrays, so a command must never be added after a run that dropped what it points at. One command
-   stays reserved for the open draw batch, which run_cmds closes first. Batches are never serial
-   (self-texturing draws go out at once), so closing one is always exactly one command. */
+   arrays, so a command must never be added after a run that dropped what it points at. CLOSE_CMDS
+   commands stay reserved for the open draw batch, which run_cmds closes first: as tiles it is one
+   command, without room for its tile lists one per WHOLE_PRIMS primitives. */
 static u64 fills[4];                    /* runs started because an array was full: commands, primitives, setups, words */
 static void reserve(u32 ncmd, u32 nprim, u32 nsetup, u32 nword) {
-    int full[4] = { ncmds + ncmd + 1 > MAX_CMDS, nprims + nprim > MAX_PRIMS, nsetups + nsetup > MAX_SETUPS, ndata + nword > MAX_DATA };
+    if (!batch_open && ncmds >= FLUSH_CMDS) run_cmds(0);        /* the GPU can start on these */
+    int full[4] = { ncmds + ncmd + CLOSE_CMDS > MAX_CMDS, nprims + nprim > MAX_PRIMS, nsetups + nsetup > MAX_SETUPS, ndata + nword > MAX_DATA };
     if (full[0] || full[1] || full[2] || full[3]) {
         for (int i = 0; i < 4; i++) fills[i] += full[i];
         run_cmds(0);
     }
-    if (ncmds + ncmd + 1 > MAX_CMDS || nprims + nprim > MAX_PRIMS || nsetups + nsetup > MAX_SETUPS || ndata + nword > MAX_DATA)
+    if (ncmds + ncmd + CLOSE_CMDS > MAX_CMDS || nprims + nprim > MAX_PRIMS || nsetups + nsetup > MAX_SETUPS || ndata + nword > MAX_DATA)
         fatal("gsvk: one recording needs more room than a whole run has");
 }
 static Cmd *put_cmd(u32 kind) {         /* room was reserved */
@@ -350,13 +418,84 @@ static void put_draw(u32 first, u32 count, u32 x0, u32 y0, u32 w, u32 h, u32 ser
     c->pc[6] = serial | (!serial && reverse ? 2u : 0u);
     c->npc = 7; c->gx = serial ? 1 : (w + 7) / 8; c->gy = serial ? 1 : (h + 7) / 8;
 }
+static u64 n_prims_seen, n_tiled;       /* for PS2_GSVK_PROF */
+/* ---- Tiles. A batch of more than one primitive is cut into 8x8-pixel tiles (one workgroup each):
+   the CPU lists the primitives whose box touches a tile, in their order, leaving out triangles that lie
+   wholly outside it, and only tiles with a list are dispatched. A pixel then tests its own tile's few
+   primitives instead of the whole batch. The list is a superset of what draws there and the shader
+   still does every exact test, so it can't change the picture. */
+typedef struct Edges { s64 e0[3], gx[3], gy[3]; int all, none; } Edges;
+static Edges edges_of(const PInfo *q) {
+    Edges E = { .all = 1 };
+    if (!q->tri || (q->x0 >> 3 == q->x1 >> 3 && q->y0 >> 3 == q->y1 >> 3)) return E;
+    const s64 X[3] = { q->X[0], q->X[1], q->X[2] }, Y[3] = { q->Y[0], q->Y[1], q->Y[2] };
+    s64 area = (X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]), sg = area > 0 ? 1 : -1;
+    E.all = 0; E.none = area == 0;
+    for (int k = 0; k < 3; k++) {       /* gs_raster.c triangle()'s edges: value at pixel (0, 0), steps per pixel */
+        int b = (k + 1) % 3, c = (k + 2) % 3;
+        E.e0[k] = (X[b] * Y[c] - X[c] * Y[b]) * sg;
+        E.gx[k] = (Y[b] - Y[c]) * sg * 16; E.gy[k] = (X[c] - X[b]) * sg * 16;
+    }
+    return E;
+}
+static inline int tile_hit(const Edges *E, int tx, int ty) {
+    if (E->all) return 1;
+    if (E->none) return 0;
+    for (int k = 0; k < 3; k++)          /* the edge's largest value over the tile's 64 pixels */
+        if (E->e0[k] + E->gx[k] * (tx * 8 + (E->gx[k] > 0 ? 7 : 0)) + E->gy[k] * (ty * 8 + (E->gy[k] > 0 ? 7 : 0)) < 0) return 0;
+    return 1;
+}
+/* 1: the batch went out as tiles (or touches none); 0: no room for its lists, draw it whole */
+static int put_tiles(u32 first, u32 count) {
+    static u32 cnt[256 * 256], at[256 * 256];
+    const int tx0 = bx0 >> 3, ty0 = by0 >> 3, tw = (bx1 >> 3) - tx0 + 1, th = (by1 >> 3) - ty0 + 1;
+    memset(cnt, 0, (size_t)(tw * th) * sizeof *cnt);
+    u32 total = 0, tiles = 0;
+    for (u32 i = 0; i < count; i++) {
+        const PInfo *q = &pinfo[first + i];
+        const Edges E = edges_of(q);
+        for (int y = q->y0 >> 3; y <= q->y1 >> 3; y++)
+            for (int x = q->x0 >> 3; x <= q->x1 >> 3; x++)
+                if (tile_hit(&E, x, y)) { cnt[(y - ty0) * tw + x - tx0]++; total++; }
+    }
+    for (int i = 0; i < tw * th; i++) tiles += cnt[i] != 0;
+    if (!tiles) return 1;
+    if (tiles > 65535 || total + tiles * 3 > MAX_BINS - nbins) return 0;
+    u32 *b = (u32 *)bufs[B_BINS].map, head = nbins, next = nbins + tiles * 3;
+    for (int i = 0; i < tw * th; i++) {
+        if (!cnt[i]) continue;
+        b[head] = (u32)(tx0 + i % tw) | (u32)(ty0 + i / tw) << 16; b[head + 1] = next; b[head + 2] = cnt[i];
+        head += 3; at[i] = next; next += cnt[i];
+    }
+    for (u32 i = 0; i < count; i++) {
+        const PInfo *q = &pinfo[first + i];
+        const Edges E = edges_of(q);
+        for (int y = q->y0 >> 3; y <= q->y1 >> 3; y++)
+            for (int x = q->x0 >> 3; x <= q->x1 >> 3; x++)
+                if (tile_hit(&E, x, y)) b[at[(y - ty0) * tw + x - tx0]++] = i;
+    }
+    Cmd *c = put_cmd(K_DRAW);
+    static int reverse = -1;
+    if (reverse < 0) reverse = getenv("PS2_GSVK_REVERSE") != NULL;
+    c->pc[0] = first; c->pc[1] = nbins; c->pc[6] = 4u | (reverse ? 2u : 0u);   /* pc[1]: the tile heads */
+    c->pc[4] = total * 8; c->pc[5] = 8;                                        /* the pixel tests, for cmd_work */
+    c->npc = 7; c->gx = tiles; c->gy = 1;
+    nbins = next;
+    return 1;
+}
 static u32 run_no;                      /* counts runs: a primitive added in an older run is gone */
 static void close_batch(void) {
     if (!batch_open) return;
     batch_open = 0;
     n_batches++;
     if (nprims - batch_first > n_largest) n_largest = nprims - batch_first;
-    put_draw(batch_first, nprims - batch_first, (u32)bx0, (u32)by0, (u32)(bx1 - bx0 + 1), (u32)(by1 - by0 + 1), 0);
+    static int tiled = -1;               /* PS2_GSVK_NOTILES=1: whole batches, as before (comparison) */
+    if (tiled < 0) tiled = getenv("PS2_GSVK_NOTILES") == NULL;
+    if (tiled && nprims - batch_first > 1 && put_tiles(batch_first, nprims - batch_first)) return;
+    /* whole, in order, in pieces: every pixel tests every primitive, and one huge dispatch could reach a GPU timeout
+       (run_cmds can only split submissions between commands) */
+    for (u32 i = batch_first; i < nprims; i += WHOLE_PRIMS)
+        put_draw(i, nprims - i < WHOLE_PRIMS ? nprims - i : WHOLE_PRIMS, (u32)bx0, (u32)by0, (u32)(bx1 - bx0 + 1), (u32)(by1 - by0 + 1), 0);
 }
 /* a primitive and its setup into the run's arrays (room reserved); returns its index */
 static u32 add_prim(const u32 setup[64], const u32 prim[48]) {
@@ -368,7 +507,12 @@ static u32 add_prim(const u32 setup[64], const u32 prim[48]) {
     }
     u32 *p = (u32 *)bufs[B_PRIM].map + nprims * 48u;
     memcpy(p, prim, 192);
+    n_prims_seen++; n_tiled += (u64)((prim[3] >> 3) - (prim[2] >> 3) + 1) * ((prim[5] >> 3) - (prim[4] >> 3) + 1) * 64u;
     p[1] = nsetups - 1;
+    PInfo *q = &pinfo[nprims];
+    q->x0 = (u16)prim[2]; q->x1 = (u16)prim[3]; q->y0 = (u16)prim[4]; q->y1 = (u16)prim[5];
+    q->tri = prim[0] == 2;
+    if (q->tri) for (int i = 0; i < 3; i++) { q->X[i] = (int)prim[8 + 13 * i] - (int)setup[35]; q->Y[i] = (int)prim[9 + 13 * i] - (int)setup[36]; }   /* less OFX, OFY */
     return nprims++;
 }
 /* One primitive drawn piece by piece in row order: bands (rows[3i..3i+2] = first row, last row,
@@ -389,6 +533,27 @@ static void draw_pieces(const u32 setup[64], const u32 prim[48], const u32 *rows
             for (u32 j = 0; j < n; j++) put_draw(first, 1, x0, y + j, w, 1, 1);
             y += n;
         }
+    }
+}
+
+/* A triangle that reads its own output, as 8x8 tiles in waves: all tiles with the same tx + ty in one dispatch, the sums
+   in rising order with a barrier between, and each tile's pixels by x + y in the same way. Exact when every read is
+   at or before its pixel in both x and y (it wants the new value, and the tiles up and left are done), or at or after
+   it in both (the old value, and the tiles down and right come later). A read up and right, or down and left, can
+   lie in a tile of the wrong wave: gs_raster.c's waves_ok leaves those serial. */
+u64 g_gsvk_waves;
+void gsvk_draw_waves(const u32 setup[64], const u32 prim[48]) {
+    n_gpu_draws++; g_gsvk_waves++;
+    close_batch();
+    /* WAVES_CMD waves a command, so that a submission can end between them (run_cmds) */
+    const u32 w0 = (prim[2] >> 3) + (prim[4] >> 3), w1 = (prim[3] >> 3) + (prim[5] >> 3);
+    u32 first = 0, at = ~0u;
+    for (u32 w = w0; w <= w1; w += WAVES_CMD) {
+        reserve(1, 1, 1, 0);
+        if (at != run_no) { first = add_prim(setup, prim); at = run_no; }
+        put_draw(first, 1, prim[2], prim[4], prim[3] - prim[2] + 1, prim[5] - prim[4] + 1, 8);
+        Cmd *c = &cmds[ncmds - 1];
+        c->pc[9] = w; c->pc[10] = w1 - w < WAVES_CMD ? w1 : w + WAVES_CMD - 1;
     }
 }
 
@@ -443,10 +608,11 @@ void gsvk_draw_rows(const u32 setup[64], const u32 prim[48], const u32 *rows, in
    (x past the buffer's pages reaches the next page row) or wraps the 2048-pixel coordinate space; the
    CPU's last write wins there, so such transfers run in one invocation in the CPU's order */
 static int rect_aliases(u32 bw, u32 psm, u32 sax, u32 say, u32 rrw, u32 rrh) {
-    u32 bits = gs_bits_per_pixel(psm);
-    u32 pw = bits <= 8 ? 128 : 64;
+    u32 pw, ph;
+    gs_page_size(psm, &pw, &ph);
     u32 per_row = bw * 64 / pw; if (!per_row) per_row = 1;
-    return sax + rrw > per_row * pw || sax + rrw > 2048 || say + rrh > 2048;
+    if (sax + rrw > per_row * pw || sax + rrw > 2048 || say + rrh > 2048) return 1;
+    return ((say + rrh + ph - 1) / ph - say / ph) * per_row > GS_MEM_SIZE / 8192u;      /* more pages than there are: it wraps onto itself */
 }
 
 void gsvk_write(u32 dbp, u32 dbw, u32 dpsm, u32 dsax, u32 dsay, u32 rrw, u32 start, const u32 *vals, u32 n) {
@@ -468,10 +634,10 @@ void gsvk_write(u32 dbp, u32 dbw, u32 dpsm, u32 dsax, u32 dsay, u32 rrw, u32 sta
 
 /* the bytes a PSM's w x h rectangle at bp/bw can touch, whole pages */
 static void span(u32 bp, u32 bw, u32 psm, u32 h, u32 *lo, u32 *hi) {
-    u32 bits = gs_bits_per_pixel(psm);
-    u32 pw = bits == 4 ? 128 : bits == 8 ? 128 : 64, ph = bits == 4 ? 128 : bits == 8 ? 64 : bits == 16 ? 64 : 32;
+    u32 pw, ph;
+    gs_page_size(psm, &pw, &ph);
     u32 per_row = bw * 64 / pw; if (!per_row) per_row = 1;
-    *lo = bp * 256; *hi = *lo + ((h + ph - 1) / ph) * per_row * 8192;
+    *lo = bp * 256; *hi = *lo + ((h + ph - 1) / ph) * per_row * 8192 + (bp & 31u ? 8192u : 0u);   /* a base inside a page: one more */
 }
 
 void gsvk_copy(u32 sbp, u32 sbw, u32 spsm, u32 ssax, u32 ssay, u32 dbp, u32 dbw, u32 dpsm, u32 dsax, u32 dsay,
@@ -482,12 +648,27 @@ void gsvk_copy(u32 sbp, u32 sbw, u32 spsm, u32 ssax, u32 ssay, u32 dbp, u32 dbw,
     span(dbp, dbw, dpsm, dsay + rrh, &dlo, &dhi);
     /* serial when source and destination can meet, or either rectangle wraps or outruns its buffer
        (the source then reads rows outside its span) */
-    int serial = overlaps(slo, shi, dlo, dhi) || rect_aliases(dbw, dpsm, dsax, dsay, rrw, rrh) || rect_aliases(sbw, spsm, ssax, ssay, rrw, rrh);
-    reserve(1, 0, 0, 0);
-    Cmd *c = put_cmd(K_COPY);
-    u32 pc[14] = { sbp, sbw, spsm, ssax, ssay, dbp, dbw, dpsm, dsax, dsay, rrw, rrh, dir, (u32)serial };
-    memcpy(c->pc, pc, sizeof pc); c->npc = 14;
-    if (serial) { c->gx = 1; c->gy = 1; } else groups_for(c, rrw * rrh);
+    static int log = -1;
+    if (log < 0) log = getenv("PS2_GSVK_BANDLOG") != NULL;
+    if (log) LOG("gsvk: @%llu copy %#x/%u psm %#x at %u,%u -> %#x/%u psm %#x at %u,%u, %ux%u dir %u", (unsigned long long)g_gs_frame, sbp, sbw, spsm, ssax, ssay, dbp, dbw, dpsm, dsax, dsay, rrw, rrh, dir);
+    const int alias = rect_aliases(dbw, dpsm, dsax, dsay, rrw, rrh) || rect_aliases(sbw, spsm, ssax, ssay, rrw, rrh);
+    int serial = overlaps(slo, shi, dlo, dhi) || alias, shift;
+    /* A copy inside one buffer (TXR0 moves its Z picture up 78 rows): a source row is D rows from its
+       destination row, so any D rows in a run read nothing they write. Runs go one after another in the
+       order TRXPOS DIR walks the rows, and leave what the CPU's pixel by pixel copy leaves. */
+    u32 run = rrh;
+    if (serial && !alias && shi <= GS_MEM_SIZE && dhi <= GS_MEM_SIZE && sbw == dbw && gs_rows_related(dbp, dpsm, sbp, spsm, dbw, &shift)) {
+        const int D = (int)ssay + shift - (int)dsay;
+        if (D) { serial = 0; run = (u32)(D < 0 ? -D : D); }
+    }
+    for (u32 done = 0; done < rrh; done += run) {
+        const u32 h = rrh - done < run ? rrh - done : run, y = dir & 2u ? rrh - done - h : done;
+        reserve(1, 0, 0, 0);
+        Cmd *c = put_cmd(K_COPY);
+        u32 pc[14] = { sbp, sbw, spsm, ssax, ssay + y, dbp, dbw, dpsm, dsax, dsay + y, rrw, h, dir, (u32)serial };
+        memcpy(c->pc, pc, sizeof pc); c->npc = 14;
+        if (serial) { c->gx = 1; c->gy = 1; } else groups_for(c, rrw * h);
+    }
 }
 
 void gsvk_clut(u32 cbp, u32 cpsm, u32 csm, u32 csa, int eight, u32 texclut) {
@@ -495,7 +676,7 @@ void gsvk_clut(u32 cbp, u32 cpsm, u32 csm, u32 csa, int eight, u32 texclut) {
     reserve(1, 0, 0, 0);
     Cmd *c = put_cmd(K_CLUT);
     u32 pc[6] = { cbp, cpsm, csm, csa, (u32)eight, texclut };
-    memcpy(c->pc, pc, sizeof pc); c->npc = 6; c->gx = 1; c->gy = 1;
+    memcpy(c->pc, pc, sizeof pc); c->npc = 6; c->gx = eight ? 4 : 1; c->gy = 1;
 }
 
 /* ------------------------------------------------------------------------------- running */
@@ -522,19 +703,79 @@ static void adapt_cap(double secs) {
 }
 static void tl_done(void) { double d = tl_now() - tl_t0; if (d > 0.05) LOG("gsvk time: %.3f s", d); }
 
+/* ---- PS2_GSVK_PROF=N: every N VBLANKs, where the time went: the GPU's own clock per kind of command
+   (commands run one after another, so the time between two stamps is one command's), the CPU's wait,
+   and how much work the draws were: pixel tests done, and what testing only the 8x8 tiles each
+   primitive's box touches would be */
+enum { P_DRAW, P_SERIAL, P_WRITE, P_COPY, P_CLUT, P_DOWN, P_KINDS };
+static struct { double gpu[P_KINDS], wait, fetch, total0, display; u64 cmds[P_KINDS], submits, runs, prims, tests, uploads0; u64 frame0; } pf;
+u64 g_gsvk_cpu_why[6];                  /* gs_raster.c to_gpu: draws left to the CPU: mipmaps, points, lines, wide, overlap */
+double g_gsvk_display;                  /* gs.c: seconds building the shown picture */
+static void prof_stamp(int kind) {      /* kind -1: the start */
+    if (prof <= 0 || cur->nq >= PROF_Q) return;
+    cur->qkind[cur->nq] = (u8)kind;
+    vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, cur->q, cur->nq++);
+}
+static void prof_begin(void) {
+    if (prof <= 0) return;
+    cur->nq = 0;
+    vkCmdResetQueryPool(cb, cur->q, 0, PROF_Q);
+    prof_stamp(-1);
+}
+static void prof_collect(struct Slot *s, double waited) {      /* the slot's submission has finished */
+    if (prof <= 0) return;
+    static u64 t[PROF_Q];
+    pf.wait += waited; pf.submits++;
+    if (s->nq > 1 && vkGetQueryPoolResults(dev, s->q, 0, s->nq, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS)
+        for (u32 i = 1; i < s->nq; i++) { pf.gpu[s->qkind[i]] += (double)(t[i] - t[i - 1]) * ts_ns * 1e-9; pf.cmds[s->qkind[i]]++; }
+    s->nq = 0;
+}
+static int prof_kind(const Cmd *c) {
+    return c->kind == K_DRAW ? (c->pc[6] & 1u ? P_SERIAL : P_DRAW) : c->kind == K_WRITE ? P_WRITE : c->kind == K_COPY ? P_COPY : P_CLUT;
+}
+static void prof_vblank(void) {
+    if (prof <= 0) return;
+    extern u64 g_gs_dispfb_writes;
+    static u64 flips0;
+    double now = tl_now();
+    if (pf.total0 == 0) { memset(&pf, 0, sizeof pf); pf.total0 = now; pf.frame0 = g_gs_frame; flips0 = g_gs_dispfb_writes; g_gsvk_display = 0; pf.uploads0 = n_uploads; memset(g_gsvk_cpu_why, 0, sizeof g_gsvk_cpu_why); return; }
+    if (g_gs_frame - pf.frame0 < (u64)prof) return;
+    double f = (double)(g_gs_frame - pf.frame0), k = 1000.0 / f;
+    LOG("gsvk prof @%llu: per VBLANK %.2f ms (%.1f game frames/s); CPU waits on GPU %.2f ms, fetches %.2f ms, shows picture %.2f ms; GPU: draws %.2f, serial %.2f, writes %.2f, "
+        "copies %.2f, cluts %.2f, download %.2f ms", (unsigned long long)g_gs_frame, (now - pf.total0) * k, (double)(g_gs_dispfb_writes - flips0) / 2 / (now - pf.total0),   /* DISPFB1 and 2, once a frame each */
+        pf.wait * k, pf.fetch * k, g_gsvk_display * k, pf.gpu[P_DRAW] * k, pf.gpu[P_SERIAL] * k, pf.gpu[P_WRITE] * k, pf.gpu[P_COPY] * k, pf.gpu[P_CLUT] * k, pf.gpu[P_DOWN] * k);
+    LOG("gsvk prof   per VBLANK: %.0f draws, %.0f batches (%.0f serial rows), %.0f writes, %.0f copies, %.0f cluts, %.1f submits, %.1f syncs; %.2fM pixel tests, "
+        "%.2fM if tiled; CPU drew %.1f (mip %llu, points %llu, lines %llu, wide %llu, overlap %llu in all)",
+        (double)n_prims_seen / f, (double)pf.cmds[P_DRAW] / f, (double)pf.cmds[P_SERIAL] / f, (double)pf.cmds[P_WRITE] / f, (double)pf.cmds[P_COPY] / f, (double)pf.cmds[P_CLUT] / f,
+        (double)pf.submits / f, (double)pf.runs / f, (double)pf.tests * 1e-6 / f, (double)n_tiled * 1e-6 / f, (double)(n_uploads - pf.uploads0) / f,
+        (unsigned long long)g_gsvk_cpu_why[0], (unsigned long long)g_gsvk_cpu_why[1], (unsigned long long)g_gsvk_cpu_why[2], (unsigned long long)g_gsvk_cpu_why[3], (unsigned long long)g_gsvk_cpu_why[4]);
+    pf.prims = 0; pf.total0 = 0; n_prims_seen = n_tiled = 0;
+    prof_vblank();
+}
+
 /* a command's cost in pixel tests, a serial one weighted for running in one invocation */
+static int reversed(void) { static int r = -1; if (r < 0) r = getenv("PS2_GSVK_REVERSE") != NULL; return r; }
 static u64 cmd_work(const Cmd *c) {
+    if (c->kind == K_DRAW && (c->pc[6] & 8u)) {      /* one command's share of the triangle's box */
+        const u32 waves = (c->pc[4] + 7) / 8 + (c->pc[5] + 7) / 8, tiles = ((c->pc[4] + 7) / 8 * ((c->pc[5] + 7) / 8) * (c->pc[10] - c->pc[9] + 1)) / waves + 1;
+        return (u64)tiles * (reversed() ? DISPATCH_COST : 64u * SERIAL_COST / 8);
+    }
+    if (c->kind == K_DRAW && (c->pc[6] & 2u)) return (u64)c->gx * c->gy * DISPATCH_COST;
     switch (c->kind) {
-    case K_DRAW: return (u64)c->pc[4] * c->pc[5] * c->pc[1] * (c->pc[6] & 1u ? SERIAL_COST : 1);
+    case K_DRAW: return (u64)c->pc[4] * c->pc[5] * (c->pc[6] & 4u ? 1u : c->pc[1]) * (c->pc[6] & 1u ? SERIAL_COST : 1);
     case K_WRITE: return (u64)c->pc[7] * (c->pc[9] ? SERIAL_COST : 1);
     case K_COPY: return (u64)c->pc[10] * c->pc[11] * (c->pc[13] ? SERIAL_COST : 1);
     default: return (u64)c->gx * c->gy * 64u;
     }
 }
+static u32 shown[2][2], nshown;         /* a VBLANK's download: only the bytes the display circuits read; 0 = everything */
+static void run_reset(void) { ncmds = nsetups = nprims = ndata = nbins = 0; run_no++; have_last_setup = 0; }
 static void run_cmds(int download) {
     close_batch();
-    if (!ncmds && !download) return;
+    if (!ncmds && !download) { run_reset(); return; }   /* batches no tile saw (zero-area triangles) leave primitives and no command */
+    pf.runs += download != 0;
     begin();
+    prof_begin();
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, NULL);
     /* in pieces of about SUBMIT_WORK pixel-primitive tests per submission, so no one submission runs
        long enough for the kernel's GPU timeout on a slow card (amdgpu resets a job after ~10 s;
@@ -552,7 +793,21 @@ static void run_cmds(int download) {
             if (w >= heavyw) { heavyw = w; heavy = i; }
         }
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[c->kind]);
-        if (c->kind == K_DRAW && (c->pc[6] & 2u)) {       /* PS2_GSVK_REVERSE: a group a dispatch, last first */
+        if (c->kind == K_DRAW && (c->pc[6] & 8u)) {
+            const int rev = reversed();
+            u32 pc[9]; memcpy(pc, c->pc, 7 * 4);
+            const u32 tx0 = pc[2] >> 3, tx1 = (pc[2] + pc[4] - 1) >> 3, ty0 = pc[3] >> 3, ty1 = (pc[3] + pc[5] - 1) >> 3;
+            for (u32 w = c->pc[9]; w <= c->pc[10]; w++) {
+                const u32 a = w > tx0 + ty1 ? w - ty1 : tx0, b = w - ty0 < tx1 ? w - ty0 : tx1;
+                pc[8] = w;
+                for (u32 k = rev ? b - a + 1 : 1; k-- > 0; ) {   /* PS2_GSVK_REVERSE: a wave's tiles one by one, last first */
+                    pc[7] = a + k;
+                    vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+                    vkCmdDispatch(cb, rev ? 1 : b - a + 1, 1, 1);
+                    barrier_all();
+                }
+            }
+        } else if (c->kind == K_DRAW && (c->pc[6] & 2u)) {       /* PS2_GSVK_REVERSE: a group a dispatch, last first */
             u32 pc[9]; memcpy(pc, c->pc, 7 * 4);
             for (u32 gy = c->gy; gy-- > 0; )
                 for (u32 gx = c->gx; gx-- > 0; ) {
@@ -566,6 +821,8 @@ static void run_cmds(int download) {
             vkCmdDispatch(cb, c->gx, c->gy, 1);
             barrier_all();
         }
+        prof_stamp(prof_kind(c));
+        if (c->kind == K_DRAW) pf.tests += (u64)c->pc[4] * c->pc[5] * (c->pc[6] & 4u ? 1u : c->pc[1]);
         work += cmd_work(c);
         if ((work >= SUBMIT_WORK || each || i + 1 - seg0 >= submit_cap) && i + 1 < ncmds) {
             if (timelog) tl_submit(seg0, i + 1, heavy, heavyw);
@@ -573,26 +830,35 @@ static void run_cmds(int download) {
             double t0 = tl_now();
             end_wait();
             adapt_cap(tl_now() - t0);
+            prof_collect(cur, tl_now() - t0);
             if (timelog) tl_done();
             begin();
+            prof_begin();
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, NULL);
             work = 0;
         }
     }
     if (download) {
-        VkBufferCopy c1 = { 0, 0, GS_MEM_SIZE }, c2 = { 0, GS_MEM_SIZE, sizeof g_gs.clut };
-        vkCmdCopyBuffer(cb, bufs[B_MEM].b, bufs[B_STAGE].b, 1, &c1);
+        VkBufferCopy c1[2] = { { 0, 0, GS_MEM_SIZE } }, c2 = { 0, GS_MEM_SIZE, sizeof g_gs.clut };
+        for (u32 i = 0; i < nshown; i++) c1[i] = (VkBufferCopy){ shown[i][0], shown[i][0], shown[i][1] - shown[i][0] };
+        vkCmdCopyBuffer(cb, bufs[B_MEM].b, bufs[B_STAGE].b, nshown ? nshown : 1, c1);
         vkCmdCopyBuffer(cb, bufs[B_CLUT].b, bufs[B_STAGE].b, 1, &c2);
         barrier_host_read();
+        prof_stamp(P_DOWN);
     }
     if (timelog) tl_submit(seg0, ncmds, heavy, heavyw);
-    double t0 = tl_now();
-    end_wait();
-    if (ncmds - seg0 >= submit_cap / 2) adapt_cap(tl_now() - t0);
+    if (download) {
+        double t0 = tl_now();
+        end_wait();
+        if (ncmds - seg0 >= submit_cap / 2) adapt_cap(tl_now() - t0);
+        prof_collect(cur, tl_now() - t0);
+    } else {
+        end_submit();
+        cur->busy = 1;
+        use_slot(&slots[(cur - slots + 1) % SLOTS]);
+    }
     if (timelog) tl_done();
-    ncmds = nsetups = nprims = ndata = 0;
-    run_no++;
-    have_last_setup = 0;
+    run_reset();
 }
 
 /* check mode: the first differing pixels, by word (address -> page/block for the log) */
@@ -640,13 +906,37 @@ static void compare(void) {
     }
 }
 
+static void fetch(void) {                /* the downloaded bytes into g_gs_mem */
+    double t0 = tl_now();
+    if (!nshown) memcpy(g_gs_mem, bufs[B_STAGE].map, GS_MEM_SIZE);
+    for (u32 i = 0; i < nshown; i++) memcpy(g_gs_mem + shown[i][0], (u8 *)bufs[B_STAGE].map + shown[i][0], shown[i][1] - shown[i][0]);
+    memcpy(g_gs.clut, (u8 *)bufs[B_STAGE].map + GS_MEM_SIZE, sizeof g_gs.clut);
+    pf.fetch += tl_now() - t0;
+}
 void gsvk_sync(void) {
     if (!g_gsvk) return;
+    nshown = 0;
     run_cmds(1);
-    if (g_gsvk == 1) {
-        memcpy(g_gs_mem, bufs[B_STAGE].map, GS_MEM_SIZE);
-        memcpy(g_gs.clut, (u8 *)bufs[B_STAGE].map + GS_MEM_SIZE, sizeof g_gs.clut);
-    } else compare();
+    if (g_gsvk == 1) fetch(); else compare();
+}
+/* vk: only the picture's own memory comes back (n ranges; anything else the CPU reads, it syncs for
+   first). n 0, ranges past 4 MB, or check mode: all of it. */
+void gsvk_vblank(int n, u32 r[2][2]) {
+    if (!g_gsvk) return;
+    int part = g_gsvk == 1 && n > 0;
+    for (int i = 0; i < n; i++) if (r[i][1] > GS_MEM_SIZE) part = 0;
+    if (part && n == 2 && r[0][0] < r[1][1] && r[1][0] < r[0][1]) {         /* copies of one command mustn't overlap */
+        if (r[1][0] < r[0][0]) r[0][0] = r[1][0];
+        if (r[1][1] > r[0][1]) r[0][1] = r[1][1];
+        n = 1;
+    }
+    if (part) {
+        nshown = (u32)n; memcpy(shown, r, sizeof shown);
+        run_cmds(1);
+        fetch();
+        nshown = 0;
+    } else gsvk_sync();
+    prof_vblank();
 }
 
 /* Test switch PS2_GS_CHECK_EACH=VBLANK (check mode): from that VBLANK on, sync after every primitive

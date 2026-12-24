@@ -18,6 +18,9 @@ void gsvk_init(void);                   /* reads PS2_GS; safe to call more than 
    frame_lo/hi: bytes the draw may write; tex_lo/hi: bytes it may read as a texture (0, 0: none). */
 void gsvk_draw(const u32 setup[64], const u32 prim[48], u32 frame_key[5],
                u32 wr_lo, u32 wr_hi, u32 tex_lo, u32 tex_hi);
+/* a triangle that reads its own output only up and left of each pixel, or only down and right (gs_raster.c waves_ok) */
+void gsvk_draw_waves(const u32 setup[64], const u32 prim[48]);
+extern u64 g_gsvk_waves;                /* triangles drawn so (tests) */
 /* a sprite that reads its own output, in row bands: rows = (first, last, serial) triples, top to
    bottom; nbands 0 = one serial dispatch */
 void gsvk_draw_rows(const u32 setup[64], const u32 prim[48], const u32 *rows, int nbands);
@@ -29,7 +32,12 @@ void gsvk_copy(u32 sbp, u32 sbw, u32 spsm, u32 ssax, u32 ssay, u32 dbp, u32 dbw,
 /* CLUT load (after the CPU's CLD decision) */
 void gsvk_clut(u32 cbp, u32 cpsm, u32 csm, u32 csa, int eight, u32 texclut);
 
+/* gs_raster.c: texel (x, y) of buffer B is texel (x, y + *shift) of A (same swizzle and width) */
+int gs_rows_related(u32 bpa, u32 psma, u32 bpb, u32 psmb, u32 bw, int *shift);
+
 /* Sync points */
+void gsvk_vblank(int n, u32 ranges[2][2]);   /* once a VBLANK: finish the frame and bring back the bytes the display
+                                           circuits read (vk), or all of them */
 void gsvk_sync(void);                   /* vk: run what's recorded, bring g_gs_mem and g_gs.clut up to date;
                                            check: run it and compare with the CPU's memory */
 void gsvk_upload(void);                 /* after the CPU drew something itself: g_gs_mem/clut -> GPU */
