@@ -735,14 +735,14 @@ static int prof_kind(const Cmd *c) {
 }
 static void prof_vblank(void) {
     if (prof <= 0) return;
-    extern u64 g_gs_dispfb_writes;
-    static u64 flips0;
+    u64 gs_pictures(u64 from[2]);
+    static u64 shown[2];
     double now = tl_now();
-    if (pf.total0 == 0) { memset(&pf, 0, sizeof pf); pf.total0 = now; pf.frame0 = g_gs_frame; flips0 = g_gs_dispfb_writes; g_gsvk_display = 0; pf.uploads0 = n_uploads; memset(g_gsvk_cpu_why, 0, sizeof g_gsvk_cpu_why); return; }
+    if (pf.total0 == 0) { memset(&pf, 0, sizeof pf); pf.total0 = now; pf.frame0 = g_gs_frame; gs_pictures(shown); g_gsvk_display = 0; pf.uploads0 = n_uploads; memset(g_gsvk_cpu_why, 0, sizeof g_gsvk_cpu_why); return; }
     if (g_gs_frame - pf.frame0 < (u64)prof) return;
     double f = (double)(g_gs_frame - pf.frame0), k = 1000.0 / f;
     LOG("gsvk prof @%llu: per VBLANK %.2f ms (%.1f game frames/s); CPU waits on GPU %.2f ms, fetches %.2f ms, shows picture %.2f ms; GPU: draws %.2f, serial %.2f, writes %.2f, "
-        "copies %.2f, cluts %.2f, download %.2f ms", (unsigned long long)g_gs_frame, (now - pf.total0) * k, (double)(g_gs_dispfb_writes - flips0) / 2 / (now - pf.total0),   /* DISPFB1 and 2, once a frame each */
+        "copies %.2f, cluts %.2f, download %.2f ms", (unsigned long long)g_gs_frame, (now - pf.total0) * k, (double)gs_pictures(shown) / (now - pf.total0),
         pf.wait * k, pf.fetch * k, g_gsvk_display * k, pf.gpu[P_DRAW] * k, pf.gpu[P_SERIAL] * k, pf.gpu[P_WRITE] * k, pf.gpu[P_COPY] * k, pf.gpu[P_CLUT] * k, pf.gpu[P_DOWN] * k);
     LOG("gsvk prof   per VBLANK: %.0f draws, %.0f batches (%.0f serial rows), %.0f writes, %.0f copies, %.0f cluts, %.1f submits, %.1f syncs; %.2fM pixel tests, "
         "%.2fM if tiled; CPU drew %.1f (mip %llu, points %llu, lines %llu, wide %llu, overlap %llu in all)",

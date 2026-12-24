@@ -273,8 +273,8 @@ static void deliver(void) {
         {   /* PS2_PERF: every 300 VBLANKs, three game-frame markers (DISPFB changes and writes, gs.c;
                VBLANKs in which the GS drew), wall time and host CPU time. Under PS2_VCLOCK they give
                the game's own rate; on the wall clock fewer mean the PC didn't keep up (for F&F) */
-            static int on = -1; static u64 last_ns, last_cpu_ns, last_flips, last_writes, last_kicks, drawn, kicks0, pix0;
-            extern u64 g_gs_flips, g_gs_dispfb_writes, g_gs_kicks, g_gs_pixels;
+            static int on = -1; static u64 last_ns, last_cpu_ns, last_writes[2], last_kicks, drawn, kicks0, pix0;
+            extern u64 g_gs_kicks, g_gs_pixels; u64 gs_pictures(u64 from[2]);
             if (on < 0) on = getenv("PS2_PERF") != NULL;
             if (on) {
                 if (g_gs_kicks != last_kicks) drawn++;
@@ -283,16 +283,16 @@ static void deliver(void) {
             if (on && frames % 300 == 0) {
                 struct timespec ts; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
                 u64 now = mono_ns(), cpu = (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
+                const double gf = (double)gs_pictures(last_writes);
                 if (last_ns) {
                     double wall = (double)(now - last_ns) / 1e9;
-                    double gf = (double)(g_gs_dispfb_writes - last_writes) / 2;     /* F&F writes DISPFB1 and 2 once a frame */
-                    LOG("perf @%ld %s: 300 VBLANKs in %.2f s wall; %.0f game frames (%.2f/s; DISPFB writes / 2, drawing in %llu VBLANKs); "
+                    LOG("perf @%ld %s: 300 VBLANKs in %.2f s wall; %.0f game frames (%.2f/s; writes to the busier DISPFB, drawing in %llu VBLANKs); "
                         "per game frame %.0f primitives, %.0f pixels visited; host CPU %.0f%% of one core",
                         frames, g_vclock ? "vclock" : "wall", wall, gf, gf / wall, (unsigned long long)drawn,
                         gf > 0 ? (double)(g_gs_kicks - kicks0) / gf : 0, gf > 0 ? (double)(g_gs_pixels - pix0) / gf : 0,
                         100.0 * (double)(cpu - last_cpu_ns) / (double)(now - last_ns));
                 }
-                last_ns = now; last_cpu_ns = cpu; last_flips = g_gs_flips; last_writes = g_gs_dispfb_writes; drawn = 0;
+                last_ns = now; last_cpu_ns = cpu; drawn = 0;
                 kicks0 = g_gs_kicks; pix0 = g_gs_pixels;
             }
         }

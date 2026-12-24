@@ -124,7 +124,7 @@ times a frame ("gsvk fills:" counts the runs each one forced): TXR0's tests/gsvk
   build one texel short fails edgeread with PS2_GSVK_REVERSE=1, on NVIDIA and AMD; the random test
   doesn't notice that one].
 - Stage 2 (2026-12-23), TXR0's Quick Race on an integrated Radeon, shared PC, a VBLANK's time: title 708 ms before (on an
-  RTX 3060), 16 after; mid-race 221 and 12. Game frames a second while racing: soft 5.9, vk 10.3; the CPU's
+  RTX 3060), 16 after; mid-race 221 and 12. Pictures a second while racing: soft 11.8, vk 20.6; the CPU's
   own work (VU1) is the limit now. The title's cost was one sprite squashing the screen into its own lower half,
   row y reading row 2(y - 112): 7 bands instead of 112 rows a pixel at a time.
 - An AMD card (GCN 1) stalled 34 times in two days of these tests and then failed. Test scripts should read the kernel
