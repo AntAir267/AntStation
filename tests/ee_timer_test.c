@@ -20,7 +20,9 @@ u32 gif_stat(void) { return 0; }
 u32 gif_read_local(u8 *d, u32 n) { (void)d; (void)n; return 0; }
 int dmac_channel(u32 o) { (void)o; return -1; }
 void dmac_start(u8 *r, int c) { (void)r; (void)c; }
-u8 *vu_mem_ptr(u32 p) { (void)p; return NULL; }
+static u8 vu_mem[0x10000]; static u32 micro_at, micro_n;
+u8 *vu_mem_ptr(u32 p) { return p - 0x11000000u < sizeof vu_mem ? vu_mem + (p - 0x11000000u) : NULL; }
+void vu_micro_written(int n, u32 at, u32 size) { if (n == 1) { micro_at = at; micro_n += size; } }
 void vif_write(int n, const u32 *w, u32 c) { (void)n; (void)w; (void)c; }
 int vif_reg_read(u32 p, u32 *o) { (void)p; (void)o; return 0; }
 int vif_reg_write(u32 p, u32 v) { (void)p; (void)v; return 0; }
@@ -70,6 +72,9 @@ int main(void) {
     now += 99; CHECK(P3 == 3, "busy at 99 us"); now += 2; CHECK(P3 == 0, "over at 101 us");
     hw_path3_sent(295 * 50); { int n = 0; while (P3 && n < 1000) n++; CHECK(n == 64, "a clock that stands still: %d reads", n); }
     hw_path3_sent(0); CHECK(P3 == 0, "nothing sent, but busy");
+    /* the EE writing VU1's program memory is told to vu1.c, its data memory isn't */
+    hw_write32(0x1100c010u, 7); CHECK(!micro_n, "a VU1 data write counted as code");
+    hw_write32(0x11008124u, 7); CHECK(micro_n == 4 && micro_at == 0x124, "code write: %u at %x", micro_n, micro_at);
     printf("EE timers: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

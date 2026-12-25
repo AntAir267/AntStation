@@ -47,9 +47,9 @@ u8 *vu_mem_ptr(u32 phys) {
 
 /* ------------------------------------------------------------------------- the loop */
 /* translated programs (gen/vu_progs.c from tools/vuc.py; weak empty table without them) */
-__attribute__((weak)) const VuProg vu_progs[] = {{0, 0, 0, 0}};
+__attribute__((weak)) const VuProg vu_progs[] = {{0, 0, 0, 0, 0, 0}};
 __attribute__((weak)) const int vu_nprogs = 0;
-static int cur_prog[2] = {-1, -1}, dirty[2] = {1, 1};
+static int over_dirty = 1;
 int g_vu_check, g_vu_interp;            /* --vu-check: lockstep against the interpreter; --vu-interp: interpreter only */
 
 /* runs sent to the pair-by-pair code because tools/vuc.py didn't foresee an address. The report names them in the form
@@ -65,28 +65,61 @@ void vu_miss(u64 hash, u32 from, u32 to) {
 void vu_miss_report(void) {
     for (int k = 0; k < 64; k++) if (misses[k].n) {
         if (k == 63) LOG("vu1 unscheduled: %llu more runs at other addresses", (unsigned long long)misses[k].n);
-        else LOG("vu1 unscheduled: 0x%016llx: 0x%x, %s, %llu runs so far", (unsigned long long)misses[k].hash, misses[k].to,
-                 misses[k].from == misses[k].to ? "start" : "computed jump", (unsigned long long)misses[k].n);
+        else if (misses[k].from == misses[k].to) LOG("vu1 unscheduled: 0x%016llx: 0x%x, start, %llu runs so far", (unsigned long long)misses[k].hash, misses[k].to, (unsigned long long)misses[k].n);
+        else LOG("vu1 unscheduled: 0x%016llx: (0x%x, 0x%x), computed jump, %llu runs so far", (unsigned long long)misses[k].hash, misses[k].from, misses[k].to, (unsigned long long)misses[k].n);
     }
 }
 
 static u64 fnv(const u8 *p, u32 n) { u64 h = 1469598103934665603ull; for (u32 i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; } return h; }
 
-void vu_micro_written(int n, u32 addr, u32 size) { (void)addr; (void)size; dirty[n] = 1; }
+/* which programs are in micro memory: 0 not known, 1 there, 2 not. An upload only puts in doubt the ones it overlaps, so
+   two programs side by side both stay, and a routine swapped in behind one costs no hashing of it */
+static u8 *there;
+void vu_micro_written(int n, u32 addr, u32 size) {
+    if (n != 1) return;
+    over_dirty = 1;
+    for (int k = 0; there && k < vu_nprogs; k++) {
+        const VuProg *p = &vu_progs[k];
+        if (addr + size > g_vu[1].micro_size || (addr < p->start + p->size && addr + size > p->start)) there[k] = 0;
+    }
+}
 
+static struct { u32 at, size, v; } over_now[16]; static int nover_now;
+void vu_over_find(const VuProg *p) {
+    nover_now = 0;
+    for (int i = 0; i < p->nover; i++) {
+        const VuOver *o = &p->over[i];
+        if (memcmp(g_vu[1].micro + o->at, o->code, o->size)) continue;
+        int k = 0;
+        while (k < nover_now && over_now[k].at != o->at) k++;
+        if (k == 16 || (k < nover_now && over_now[k].size >= o->size)) continue;      /* one that starts like another: the longer */
+        over_now[k].at = o->at; over_now[k].size = o->size; over_now[k].v = (u32)i + 1;
+        if (k == nover_now) nover_now++;
+    }
+}
+u32 vu_over(u32 addr) {
+    for (int k = 0; k < nover_now; k++) if (addr - over_now[k].at < over_now[k].size) return over_now[k].v;
+    return 0;
+}
+
+/* the translated program in micro memory that has pc, or -1 */
 static int find_prog(int n, u32 pc) {
     VU *v = &g_vu[n];
-    if (n != 1) return -1;
-    if (dirty[n]) {
-        cur_prog[n] = -1;
-        for (int k = 0; k < vu_nprogs; k++) {
+    if (n != 1 || !vu_nprogs) return -1;
+    if (!there && !(there = calloc((size_t)vu_nprogs, 1))) return -1;
+    static int cur = -1;
+    int k = cur;
+    if (k < 0 || there[k] != 1 || pc - vu_progs[k].start >= vu_progs[k].size) {
+        for (k = 0; k < vu_nprogs; k++) {
             const VuProg *p = &vu_progs[k];
-            if (p->size && p->start + p->size <= v->micro_size && fnv(v->micro + p->start, p->size) == p->hash) { cur_prog[n] = k; break; }
+            if (pc < p->start || pc - p->start >= p->size || p->start + p->size > v->micro_size) continue;
+            if (!there[k]) there[k] = fnv(v->micro + p->start, p->size) == p->hash ? 1 : 2;
+            if (there[k] == 1) break;
         }
-        dirty[n] = 0;
+        if (k == vu_nprogs) return -1;
+        cur = k; over_dirty = 1;
     }
-    int k = cur_prog[n];
-    if (k < 0 || pc < vu_progs[k].start || pc >= vu_progs[k].start + vu_progs[k].size) return -1;
+    if (over_dirty) { vu_over_find(&vu_progs[k]); over_dirty = 0; }
     return k;
 }
 

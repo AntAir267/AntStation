@@ -9,6 +9,7 @@ go pads make -f tests/pads.mk check
 go save make -f tests/savestate.mk check
 go mmi make -f tests/mmi_hl.mk check
 go eesys make -f tests/ee_sys.mk check
+go install python3 -I tests/install_test.py
 go hang make -f tests/hang.mk check
 go pspio make -f tests/psp_io.mk check
 go python2 make -f python2/tests/python2.mk check -j$n

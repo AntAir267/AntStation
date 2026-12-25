@@ -1,23 +1,33 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-/* Start-up self-test of the double arithmetic gs_draw.comp relies on (gs_vk.c selftest): for each
-   case (a, b, c) in Data, write ddiv(a, b), fma(a, b, c) and a * b + c (precise: no fusing). The
-   CPU compares them with its own correctly rounded results; if any differ, the GPU GS stays off. */
+/* Start-up self-test of the double arithmetic gs_pixel.glsl relies on (gs_vk.c selftest). A case is a, b, c and the CPU's
+   a / b, c / b, a * b + c and 1 / b, two words each. The divides are the drawing's own ddiv, in the version DIV picks, as the
+   drawing has them: two by one divisor (uv_of), and a constant 1 over a value (sample_mip), which a driver may turn into a
+   reciprocal. A wrong case leaves the GPU's answers in place of the CPU's and is counted in the head. */
 #extension GL_ARB_gpu_shader_int64 : require
 layout(local_size_x = 64) in;
 #include "gs_math.glsl"
-layout(std430, set = 0, binding = 5) buffer Data { uint data[]; };
+layout(std430, set = 0, binding = 5) buffer Data {
+    uint bad_div, bad_sum;              /* how many cases have a wrong quotient, a wrong a * b + c */
+    uint first_div, first_sum;          /* the first of them */
+    uint data[];
+};
 layout(push_constant) uniform PC { uint count; } pc;
 double rd(uint i) { return packDouble2x32(uvec2(data[i], data[i + 1u])); }
-void wr(uint i, double v) { uvec2 u = unpackDouble2x32(v); data[i] = u.x; data[i + 1u] = u.y; }
+bool differs(uint i, double v) {
+    uvec2 u = unpackDouble2x32(v);
+    if (u.x == data[i] && u.y == data[i + 1u]) return false;
+    data[i] = u.x; data[i + 1u] = u.y;
+    return true;
+}
 void main() {
     uint k = gl_GlobalInvocationID.x;
     if (k >= pc.count) return;
-    uint o = k * 12u;
+    uint o = k * 14u;
     double a = rd(o), b = rd(o + 2u), c = rd(o + 4u);
-    wr(o + 6u, ddiv(a, b));
-    precise double f = fma(a, b, c);   /* precise: GLSL lets a driver split an fma that isn't */
-    wr(o + 8u, f);
+    double q = ddiv(a, b), q2 = ddiv(c, b), q3 = ddiv(1.0LF, b);
     precise double m = a * b + c;
-    wr(o + 10u, m);
+    bool d = differs(o + 6u, q), d2 = differs(o + 8u, q2), d3 = differs(o + 12u, q3);
+    if (d || d2 || d3) { atomicAdd(bad_div, 1u); atomicMin(first_div, k); }
+    if (differs(o + 10u, m)) { atomicAdd(bad_sum, 1u); atomicMin(first_sum, k); }
 }

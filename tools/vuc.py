@@ -10,7 +10,8 @@ memory, checked when an MPG upload changes it). Programs come from the ELF's .DV
 (GCC/SN builds, e.g. F&F) or, for other builds, from the VIF1 packets the game uploads them with:
 VU1_MPG in CONFIG_DIR/patches.py lists the address of each program's first MPG code (--find prints the
 likely ones). Neither: an empty table, and the interpreter runs everything.
-VU1_ENTRIES there lists addresses the schedule should also cover (entries()).
+VU1_ENTRIES there lists addresses the schedule should also cover (entries()); VU1_OVERLAYS lists routines the game swaps
+in behind a program (overlays()).
 
 Every pair calls vu_pair() from runtime/vu_ops.h with its two instruction words as constants and
 the small up_/lw_ functions made for those words (the decoders, folded per word),
@@ -81,18 +82,47 @@ def find(elf):
 
 
 def entries(config, progs):
-    """VU1_ENTRIES in CONFIG_DIR/patches.py: {program hash: [addresses]} where runs start, or computed jumps land, beyond
-    what entries_of() and schedule() work out. PS2_GS_STATS=1 prints the ones a game still misses, ready to paste."""
+    """VU1_ENTRIES in CONFIG_DIR/patches.py: {program hash: [address or (jump, target)]} beyond what entries_of() and
+    schedule() work out. An address is where runs start or any computed jump may land; a (jump, target) is one computed
+    jump's target, which costs fewer states. PS2_GS_STATS=1 prints the ones a game still misses, ready to paste."""
     path = os.path.join(config, 'patches.py') if config else ''
     listed = runpy.run_path(path).get('VU1_ENTRIES', {}) if os.path.exists(path) else {}
     size = {fnv(img): (start, len(img)) for name, start, img in progs}
+    over = overlays(None, config, progs)
     for h, at in listed.items():
         if h not in size:
             sys.exit('vuc: VU1_ENTRIES in %s: no program with hash %#018x' % (path, h))
-        for a in at:
-            if a & 7 or not size[h][0] <= a < size[h][0] + size[h][1] - 8:
-                sys.exit('vuc: VU1_ENTRIES in %s: %#x is not a pair of program %#018x' % (path, a, h))
+        main = lambda a: size[h][0] <= a < size[h][0] + size[h][1] - 8
+        for e in at:
+            for a in e if isinstance(e, tuple) else (e,):
+                if a & 7 or not (main(a) or isinstance(e, tuple) and any(o <= a < o + n - 8 for o, n, _ in over.get(h, ()))):
+                    sys.exit('vuc: VU1_ENTRIES in %s: %#x is not a pair of program %#018x' % (path, a, h))
     return listed
+
+
+def overlays(elf, config, progs):
+    """VU1_OVERLAYS in CONFIG_DIR/patches.py: {program hash: [(address in the ELF, bytes, [VU1 addresses])]}, routines the
+    game uploads behind that program while it stays loaded, several to one place in turn [F&F: 13 routines, two places].
+    Returns {program hash: [(VU1 address, size, bytes)]}, one entry per routine and address (bytes None without an ELF)."""
+    path = os.path.join(config, 'patches.py') if config else ''
+    listed = runpy.run_path(path).get('VU1_OVERLAYS', {}) if os.path.exists(path) else {}
+    size, out = {fnv(img): (start, start + len(img)) for name, start, img in progs}, {}
+    for h, routines in listed.items():
+        if h not in size:
+            sys.exit('vuc: VU1_OVERLAYS in %s: no program with hash %#018x' % (path, h))
+        for ea, n, places in routines:
+            img = None
+            if elf:
+                try:
+                    o = elf.off(ea)
+                except (ValueError, KeyError):
+                    sys.exit('vuc: VU1_OVERLAYS in %s: %#x is not in the ELF' % (path, ea))
+                img = bytes(elf.d[o:o + n])
+            for a in places:
+                if a & 7 or n & 7 or n < 16 or a + n > 0x4000 or (a < size[h][1] and a + n > size[h][0]) or (elf and len(img) != n):
+                    sys.exit('vuc: VU1_OVERLAYS in %s: %#x bytes of %#x don\'t fit at VU1 %#x' % (path, n, ea, a))
+                out.setdefault(h, []).append((a, n, img))
+    return out
 
 
 def programs(elf, config=None):
@@ -339,14 +369,55 @@ def entries_of(start, pairs):
     return sorted(out)
 
 
-def schedule(start, pairs, mmask, cap, listed=()):
-    """Every (pair, next pc, ending, state) a run can reach: {node: (step result, [successor nodes], computed jump?)}"""
-    n, uses = len(pairs), [vf_use(*p) for p in pairs]
+def hand_links(pairs, start):
+    """{integer register: addresses} a routine may return to where the link is set by hand: IADDIU reg, vi0, address / 8
+    right before or after a B or a computed jump"""
+    op, out = [None if hi >> 31 else lo >> 25 for lo, hi in pairs], {}
+    for k, (lo, hi) in enumerate(pairs):
+        if op[k] == 0x08 and not lo >> 11 & 15 and {0x20, 0x24} & set(op[max(k - 1, 0):k + 2]):
+            a = ((lo >> 10 & 0x7800) | (lo & 0x7ff)) * 8
+            if start <= a < start + 8 * len(pairs):
+                out.setdefault(lo >> 16 & 15, set()).add(a)
+    return out
+
+
+def all_pairs(start, pairs, over):
+    """{virtual pc: (lower, upper)}. An overlay's pairs are at address | v << 16, v being its number from 1: the same
+    address holds different code from one run to the next, never within one (nothing uploads while a program runs)."""
+    code = {start + 8 * k: p for k, p in enumerate(pairs)}
+    for v, (a, n, img) in enumerate(over, 1):
+        code.update((a + o | v << 16, struct.unpack_from('<II', img, o)) for o in range(0, n, 8))
+    return code
+
+
+def schedule(start, pairs, mmask, cap, listed=(), over=()):
+    """Every (pair, next pc, ending, state) a run can reach: {node: (step result, [successor nodes], computed jump?)}
+    Both pcs are virtual (all_pairs)."""
+    n, code = len(pairs), all_pairs(start, pairs, over)
+    uses, links = {p: vf_use(*p) for p in set(code.values())}, hand_links(pairs, start)
+    one = {}
+    for e in listed:
+        if isinstance(e, tuple):
+            one.setdefault(e[0], set()).add(e[1])
+    listed = {e for e in listed if not isinstance(e, tuple)}
+    covers = lambda v, a: over[v - 1][0] <= a < over[v - 1][0] + over[v - 1][1]
+    same = lambda pc, a: a | pc >> 16 << 16 if pc >> 16 and covers(pc >> 16, a) else a       # address a as the code at pc sees it
+
+    def targets(pc):
+        """where the computed jump at pc may go: from an overlay to the places listed for it or a hand-set link; one
+        that lands on overlays may find any of them, but for those that would replace the code at pc"""
+        a, v, out = pc & 0xffff, pc >> 16, []
+        to = one.get(a, set()) | (links.get(code[pc][0] >> 11 & 15, set()) if v else likely)
+        for t in sorted(to):
+            if start <= t < start + 8 * n:
+                out.append(t)
+            out += [t | w << 16 for w in range(1, len(over) + 1) if covers(w, t) and
+                    (not v or w == v or over[w - 1][0] >= over[v - 1][0] + over[v - 1][1] or over[v - 1][0] >= over[w - 1][0] + over[w - 1][1])]
+        return out
     jump = {k for k, (lo, hi) in enumerate(pairs) if not hi >> 31 and lo >> 25 == 0x20}
     # a computed jump's likely targets: returns, and tables of B's
     likely = {start + 8 * k + 16 for k, (lo, hi) in enumerate(pairs) if not hi >> 31 and lo >> 25 in (0x21, 0x25)} | \
         {start + 8 * k for k in jump if {k - 2, k - 1, k + 1, k + 2} & jump} | set(listed)
-    inside = lambda a: start <= a < start + 8 * n
     ents = [(e, e + 8 & mmask, 0, CLEAN) for e in sorted(set(entries_of(start, pairs)) | set(listed))]
     nodes, todo = {}, list(reversed(ents))
     while todo:
@@ -356,20 +427,19 @@ def schedule(start, pairs, mmask, cap, listed=()):
         if len(nodes) >= cap:
             raise TooMany('more than %d states' % cap)
         pc, npc, ending, S = node
-        k = (pc - start) // 8
-        lo, hi = pairs[k]
-        res = step(pairs[k], uses[k], S)
+        lo, hi = code[pc]
+        res = step(code[pc], uses[code[pc]], S)
         succ, computed, op = [], False, None if hi >> 31 else lo >> 25
         if not ending:
-            to = pc + 8 + (((lo & 0x7ff) ^ 0x400) - 0x400) * 8 & mmask
-            nxt = [npc + 8 & mmask]
+            to = same(pc, (pc & 0xffff) + 8 + (((lo & 0x7ff) ^ 0x400) - 0x400) * 8 & mmask)
+            nxt = [same(npc, (npc & 0xffff) + 8 & mmask)]
             if op in (0x20, 0x21):
                 nxt = [to]
             elif op in COND:
                 nxt.append(to)
             elif op in (0x24, 0x25):
-                nxt, computed = sorted(likely), True
-            if not inside(npc):
+                nxt, computed = targets(pc), True
+            if npc not in code:
                 raise TooMany('runs out of its code at %#x' % npc)
             succ = [(npc, t, hi >> 30 & 1, res[5]) for t in nxt]
             todo.extend(reversed(succ))
@@ -377,9 +447,10 @@ def schedule(start, pairs, mmask, cap, listed=()):
     return ents, nodes
 
 
-def scheduled_c(name, start, img, mmask, cap, listed=()):
+def scheduled_c(name, start, img, mmask, cap, listed=(), over=()):
     pairs = [struct.unpack_from('<II', img, 8 * k) for k in range(len(img) // 8)]
-    ents, nodes = schedule(start, pairs, mmask, cap, listed)
+    ents, nodes = schedule(start, pairs, mmask, cap, listed, over)
+    code, real = all_pairs(start, pairs, over), lambda pc: pc & 0xffff
     h = '0x%016xull' % fnv(img)
     # how many older flag values each node must be left with (0: only the current one), per kind
     writes = {'m': lambda lo, hi: sets_mac(hi) or (not hi >> 31 and lo >> 25 == 0x15),
@@ -387,7 +458,7 @@ def scheduled_c(name, start, img, mmask, cap, listed=()):
     writes['s'] = writes['m']
     info, order, preds = {}, list(nodes), {n: [] for n in nodes}
     for node, (res, succ, computed) in nodes.items():
-        lo, hi = pairs[(node[0] - start) // 8]
+        lo, hi = code[node[0]]
         kind = None if hi >> 31 else FLAG_READ.get(lo >> 25)
         read = visible(res[4] if kind == 'c' else res[3]) if kind else 0
         info[node] = (lo, hi, kind, read)
@@ -485,7 +556,7 @@ def scheduled_c(name, start, img, mmask, cap, listed=()):
                 if op != 0x21:
                     L.append('k = ((u32)v->vi[%d] * 8) & 0x%xu;' % (is_, mmask))
                 if op != 0x24 and it:
-                    L.append('v->vi[%d] = 0x%x;' % (it, (pc + 16) // 8))
+                    L.append('v->vi[%d] = 0x%x;' % (it, (real(pc) + 16) // 8))
             elif lo != NOP_LO:
                 L.append('lx_%08x(r);' % lo)
             if split:
@@ -494,7 +565,7 @@ def scheduled_c(name, start, img, mmask, cap, listed=()):
                 L.append('vu_kick(v, ka); }')
             nxt = None
             if ending:
-                L.append('v->tpc = 0x%x; r->t = T; return 1;' % npc)
+                L.append('v->tpc = 0x%x; r->t = T; return 1;' % real(npc))
             elif computed:
                 sw = ' '.join('case 0x%x: %s' % (t[1], go(t, node)) for t in succ)
                 S_ = S2
@@ -504,8 +575,10 @@ def scheduled_c(name, start, img, mmask, cap, listed=()):
                     name, num[node], len(S_[0]), len(S_[1]), S_[2], S_[3], S_[4], S_[5], len(S_[6]), len(S_[7]), S_[8],
                     ', '.join('{%d, %d}' % q for q in S_[0]) or '{0, 0}', ', '.join('{%d, %d}' % q for q in S_[1]) or '{0, 0}',
                     ', '.join(map(str, S_[6])), ', '.join(map(str, S_[7]))))
-                L.append('switch (k) { %s default: vu_miss(%s, 0x%x, k); vu_leave(r, &st_%s_%d, T, steps, m, s, c, vo); return vup_%s(r, 0x%x, k, %d); }' % (
-                    sw, h, pc, name, num[node], name, npc, hi >> 30 & 1))
+                # the pair-by-pair code has the program's own pairs only
+                rest = 'vu_interp_from(r, 0x%x, k, %d); return 1;' if npc >> 16 else 'return vup_%s(r, 0x%%x, k, %%d);' % name
+                L.append('switch (%s) { %s default: vu_miss(%s, 0x%x, k); vu_leave(r, &st_%s_%d, T, steps, m, s, c, vo); %s }' % (
+                    'k | vu_over(k) << 16' if over else 'k', sw, h, real(pc), name, num[node], rest % (real(npc), hi >> 30 & 1)))
                 stack.extend(reversed(succ))
             else:
                 if len(succ) == 2:
@@ -553,19 +626,39 @@ def program_c(name, start, img, mmask):
     return '\n'.join(out)
 
 
-def dump(progs, d, listed):
+def dump(progs, d, listed, over):
     """--dump DIR: program images and their entries (pc after each E-bit pair's delay slot, and
-    0) for tests/vu_prog_check.c. Game data: keep it in work/, never commit."""
+    0) for tests/vu_prog_check.c. A program with overlays also gets an image per routine, each place holding a different
+    one, and an image with a routine nobody listed. Their lines end in "@" and values / 8 that lead into and
+    out of the routines, for the test to put in registers and memory. Game data: keep it in work/, never commit."""
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, 'progs.txt'), 'w') as f:
         for k, (name, start, img) in enumerate(progs):
             open(os.path.join(d, '%s.bin' % name), 'wb').write(img)
-            ents = {start} | set(listed.get(fnv(img), ()))
+            ents = {start} | {e for e in listed.get(fnv(img), ()) if not isinstance(e, tuple)}
             for i in range(0, len(img) - 8, 8):
                 lo, hi = struct.unpack_from('<II', img, i)
                 if hi & 0x40000000 and start + i + 16 < start + len(img):
                     ents.add(start + i + 16)
-            f.write('%d %s %#x %s\n' % (k, name, start, ' '.join('%#x' % e for e in sorted(ents))))
+            line = ' '.join('%#x' % e for e in sorted(ents))
+            f.write('%d %s %#x %s\n' % (k, name, start, line))
+            mine = over.get(fnv(img), ())
+            places = sorted({a for a, n, _ in mine})
+            pairs = [struct.unpack_from('<II', img, i) for i in range(0, len(img), 8)]
+            leads = [a // 8 for a in places] + sorted(a // 8 for s in hand_links(pairs, start).values() for a in s)
+            at = {a: [r for b, n, r in mine if b == a] for a in places}
+            count = max([len(r) for r in at.values()] + [0])
+            for j in range(count + 1 if mine else 0):
+                whole = bytearray(0x4000 - start)
+                whole[:len(img)] = img
+                for p, a in enumerate(places):
+                    r = bytearray(at[a][(j + p) % len(at[a])])
+                    if j == count:                      # not a listed one: its first pair does nothing
+                        r[:8] = struct.pack('<II', NOP_LO, 0x2ff)
+                    whole[a - start:a - start + len(r)] = r
+                sub = '%s_%s' % (name, 'unlisted' if j == count else 'over%d' % j)
+                open(os.path.join(d, '%s.bin' % sub), 'wb').write(whole)
+                f.write('%d %s %#x %s @ %s\n' % (k, sub, start, line, ' '.join('%#x' % x for x in leads)))
 
 
 def main():
@@ -577,14 +670,16 @@ def main():
         d = sys.argv[i + 1]
         del sys.argv[i:i + 2]
         config = sys.argv[3] if len(sys.argv) > 3 else None
-        progs = programs(Elf(sys.argv[1]), config)
-        dump(progs, d, entries(config, progs))
+        elf = Elf(sys.argv[1])
+        progs = programs(elf, config)
+        dump(progs, d, entries(config, progs), overlays(elf, config, progs))
         return
     elf = Elf(sys.argv[1])
     out = sys.argv[2]
     os.makedirs(out, exist_ok=True)
     progs = programs(elf, sys.argv[3] if len(sys.argv) > 3 else None)
-    listed = entries(sys.argv[3] if len(sys.argv) > 3 else None, progs)
+    config = sys.argv[3] if len(sys.argv) > 3 else None
+    listed, over = entries(config, progs), overlays(elf, config, progs)
     path = os.path.join(out, 'vu_progs.c')
     if not progs:
         if os.path.exists(path):
@@ -601,6 +696,11 @@ def main():
             uses.add((hi, lo))
             if not hi & 0x80000000:
                 lws.add(lo)
+        for a, n, code in over.get(fnv(img), ()):
+            for lo, hi in struct.iter_unpack('<II', code):
+                ups.add(hi)
+                if not hi & 0x80000000:
+                    lws.add(lo)
     parts.append('\n'.join('static void up_%08x(Run *r, Upper *u) { upper_body(r, 0x%08xu, u); }' % (w, w) for w in sorted(ups)))
     parts.append('\n'.join('static int lw_%08x(Run *r, u32 *to) { return lower_body(r, 0x%08xu, to); }' % (w, w) for w in sorted(lws)) + '\n')
     parts.append('\n'.join('static void ud_%08x(Run *r) { Upper u; upper_body(r, 0x%08xu, &u); vu_put(r->v, &u); }' % (w, w) for w in sorted(ups)))
@@ -609,13 +709,23 @@ def main():
     rows = []
     for name, start, img in progs:
         parts.append(program_c(name, start, img, 0x3fff) + '\n')
+        mine, table = over.get(fnv(img), ()), '0, 0'
         try:
-            code, states = scheduled_c(name, start, img, 0x3fff, 12 * (len(img) // 8) + 2000, listed.get(fnv(img), ()))
+            cap = 12 * ((len(img) + sum(n for a, n, _ in mine)) // 8) + 2000
+            code, states = scheduled_c(name, start, img, 0x3fff, cap, listed.get(fnv(img), ()), mine)
             how = 'scheduled, %d states' % states
+            if mine:
+                how += ' with %d overlays' % len(mine)
+                table = 'over_%s, %d' % (name, len(mine))
+                images = sorted({c for a, n, c in mine})
+                for j, c in enumerate(images):
+                    parts.append('static const u32 oc_%s_%d[] = {%s};' % (name, j, ', '.join('0x%xu' % w for w, in struct.iter_unpack('<I', c))))
+                parts.append('static const VuOver over_%s[] = {\n%s\n};\n' % (name, '\n'.join(
+                    '    {0x%x, 0x%x, oc_%s_%d},' % (a, n, name, images.index(c)) for a, n, c in mine)))
         except TooMany as e:
             code, how = 'static int vus_%s(Run *r, u32 pc) { return vup_%s(r, pc, (pc + 8) & 0x3fffu, 0); }' % (name, name), 'not scheduled: %s' % e
         parts.append(code + '\n')
-        rows.append('    {0x%x, 0x%x, 0x%016xull, vus_%s},' % (start, len(img), fnv(img), name))
+        rows.append('    {0x%x, 0x%x, 0x%016xull, vus_%s, %s},' % (start, len(img), fnv(img), name, table))
         print('vuc: program %s at %#x, %d pairs, hash %016x, %s, %d KB of C' % (name, start, len(img) // 8, fnv(img), how, len(code) >> 10))
     parts.append('const VuProg vu_progs[] = {\n%s\n};\nconst int vu_nprogs = %d;\n' % ('\n'.join(rows), len(rows)))
     data = '\n'.join(parts)

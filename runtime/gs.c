@@ -22,6 +22,9 @@
 #include "movie.h"
 #include "gs.h"
 #include "gs_vk.h"
+#include "gs_rec.h"
+
+int g_gs_rec;                           /* gs_rec.h: 2 while recording */
 
 /* ------------------------------------------------------------------- privileged registers */
 
@@ -48,9 +51,14 @@ static void raise_event(u32 bit) {
     if (!(hw_gs_imr() & (bit << 8))) k_irq_raise(0);
 }
 
+static u32 set_crt(u32 interlace, u64 ffmd) {
+    smode2 = (smode2 & ~3ull) | (interlace & 1u) | ((ffmd & 1u) << 1);
+    return 0;
+}
 void gs_set_crt(u32 interlace, u32 mode, u32 ffmd) {
     (void)mode;
-    smode2 = (smode2 & ~3ull) | (interlace & 1u) | ((ffmd & 1u) << 1);
+    if (GS_REC_ON) { gs_rec_call(GSR_CRT, interlace, ffmd, set_crt); return; }
+    set_crt(interlace, ffmd);
 }
 
 u64 gs_priv_read(u32 a) {
@@ -78,7 +86,7 @@ u64 gs_priv_read(u32 a) {
     }
 }
 
-void gs_priv_write(u32 a, u64 v) {
+static u32 priv_write(u32 a, u64 v) {
     switch (a & 0x1ff0u) {
     case 0x0000: pmode = v; break;
     case 0x0010: smode1 = v; break;
@@ -118,6 +126,11 @@ void gs_priv_write(u32 a, u64 v) {
     case 0x1080: siglblid = v; break;
     default: break;
     }
+    return 0;
+}
+void gs_priv_write(u32 a, u64 v) {
+    if (GS_REC_ON) { gs_rec_call(GSR_PRIV, a, v, priv_write); return; }
+    priv_write(a, v);
 }
 
 /* ------------------------------------------------------------------- drawing registers */
@@ -426,8 +439,14 @@ static u32 circuit_pixel(const Circuit *c, u32 x, u32 y) {
     return v;
 }
 
+int g_gs_touched = 1;                   /* gs.h */
+void gs_touched(void) { g_gs_touched = 1; }
+
 static u8 *frame_buf;
 static size_t frame_cap;
+/* The picture frame_buf holds, for a VBLANK at which nothing changed: its size (kept_w 0: none) and the registers it was built from */
+static int kept_w, kept_h;
+static u64 kept_regs[7];
 
 /* PMODE: EN1 (bit 0), EN2 (1), MMOD (5: 1 = blend by ALP, 0 = by circuit 1's alpha), AMOD (6),
    SLBG (7: 1 = blend circuit 1 over BGCOLOR instead of circuit 2), ALP (8-15).
@@ -436,6 +455,7 @@ static size_t frame_cap;
    hardware blends a lone circuit 1 against black by ALP; games show single circuits with ALP 0xFF].
    A pixel alpha of 0x80 counts as fully circuit 1 [guess: the PCRTC's alpha scale]. */
 int gs_display_image(const u8 **rgba, int *w, int *h) {
+    kept_w = 0;                         /* frame_buf is about to change; vsync keeps the picture it asked for */
     int en1 = pmode & 1u, en2 = (pmode >> 1) & 1u;
     Circuit c1, c2;
     int ok1 = en1 && circuit(0, &c1), ok2 = en2 && circuit(1, &c2);
@@ -492,12 +512,22 @@ static void gs_stats(void) {
     memcpy(last, g_gif_stats, sizeof last); lastk = g_gs_kicks;
 }
 
-void gs_vsync(void) {
+static u32 vsync(u32 a, u64 v) {
+    (void)a; (void)v;
     g_gs_frame++;
     gs_stats();
     if (smode2 & 1u) odd_field ^= 1;
     raise_event(8);                                     /* VSINT */
     gsvk_init();                                        /* PS2_GS_CHECK_FROM: check mode may start here */
+    /* Everything gs_display_image reads besides GS memory (not the field: both show the same picture). When all of it and the
+       memory are as they were, the kept picture is shown again. Check mode compares at every VBLANK, so it never skips. */
+    const u64 regs[7] = { pmode, smode2, dispfb[0], dispfb[1], display[0], display[1], bgcolor };
+    if (movie_active()) kept_w = 0;
+    if (kept_w && !g_gs_touched && g_gsvk != 2 && !memcmp(regs, kept_regs, sizeof regs)) {
+        gsvk_vblank(-1, NULL);
+        video_present_rgba(frame_buf, kept_w, kept_h);
+        return 0;
+    }
     u32 seen[2][2]; int nseen = 0;
     for (int i = 0; i < 2 && g_gsvk == 1; i++) {
         Circuit c;
@@ -510,7 +540,7 @@ void gs_vsync(void) {
         seen[nseen][0] = c.fbp * 256; seen[nseen][1] = c.fbp * 256 + (rows + ph - 1) / ph * per_row * 8192; nseen++;
     }
     gsvk_vblank(nseen, seen);                                      /* the Vulkan GS: run the frame's work (check: compare) */
-    if (movie_active()) return;
+    if (movie_active()) return 0;
     const u8 *rgba;
     int w, h;
     extern double g_gsvk_display;
@@ -519,5 +549,42 @@ void gs_vsync(void) {
     int shown = gs_display_image(&rgba, &w, &h);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     g_gsvk_display += (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
-    if (shown) video_present_rgba(rgba, w, h);
+    if (!shown) return 0;                               /* g_gs_touched stays set until there is a picture */
+    g_gs_touched = 0;
+    kept_w = w; kept_h = h; memcpy(kept_regs, regs, sizeof regs);
+    video_present_rgba(rgba, w, h);
+    return 0;
+}
+void gs_vsync(void) {
+    static int armed = -1;                              /* PS2_GS_RECORD (gs_rec.h) */
+    if (armed < 0) armed = gs_rec_vblank ? gs_rec_arm() : 0;
+    if (!armed) { vsync(0, 0); return; }
+    if (GS_REC_ON) gs_rec_call(GSR_VBLANK, (u32)movie_active(), 0, vsync); else vsync(0, 0);
+    armed = gs_rec_vblank();                            /* starts and ends the recording; 0 when it's done */
+}
+
+/* Recorder and replayer (gs_rec.c): registers, privileged and drawing, field by field in a fixed order */
+void gs_state(GsIo io) {
+    u64 *priv[] = { &pmode, &smode1, &smode2, &srfsh, &synch1, &synch2, &syncv, &dispfb[0], &dispfb[1], &display[0], &display[1],
+                    &extbuf, &extdata, &extwrite, &bgcolor, &busdir, &siglblid, &csr, &g_gs_frame };
+    for (size_t i = 0; i < sizeof priv / sizeof *priv; i++) io(priv[i], 8);
+    io(&odd_field, 4); io(&finish_pending, 4);
+    u32 imr = hw_gs_imr();
+    io(&imr, 4); hw_set_gs_imr(imr);
+    GsState *s = &g_gs;
+    u64 *regs[] = { &s->prim, &s->prmode, &s->prmodecont, &s->rgbaq, &s->st, &s->uv, &s->fog, &s->texclut, &s->scanmsk, &s->texa, &s->fogcol,
+                    &s->dimx, &s->dthe, &s->colclamp, &s->pabe, &s->bitbltbuf, &s->trxpos, &s->trxreg, &s->trxdir };
+    for (size_t i = 0; i < sizeof regs / sizeof *regs; i++) io(regs[i], 8);
+    for (int c = 0; c < 2; c++) {
+        GsContext *x = &s->ctx[c];
+        u64 *r[] = { &x->tex0, &x->clamp, &x->tex1, &x->xyoffset, &x->miptbp1, &x->miptbp2, &x->scissor, &x->alpha, &x->test, &x->fba, &x->frame, &x->zbuf };
+        for (size_t i = 0; i < sizeof r / sizeof *r; i++) io(r[i], 8);
+    }
+    io(&s->q, 4); io(&s->count, 4);
+    for (int i = 0; i < 3; i++) {
+        GsVertex *v = &s->queue[i];
+        io(&v->x, 4); io(&v->y, 4); io(&v->z, 4); io(&v->r, 1); io(&v->g, 1); io(&v->b, 1); io(&v->a, 1); io(&v->f, 1);
+        io(&v->q, 4); io(&v->s, 4); io(&v->t, 4); io(&v->u, 4); io(&v->v, 4);
+    }
+    io(s->clut, sizeof s->clut); io(&s->cbp0, 4); io(&s->cbp1, 4);
 }

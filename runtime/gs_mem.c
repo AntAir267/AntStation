@@ -18,6 +18,7 @@
 #include "kernel.h"
 #include "gs.h"
 #include "gs_vk.h"
+#include "gs_rec.h"
 
 GsState g_gs;
 u8 g_gs_mem[GS_MEM_SIZE] __attribute__((aligned(64)));
@@ -191,7 +192,7 @@ void gs_write_pixel(u32 psm, u32 bp, u32 bw, u32 x, u32 y, u32 value) {
 
 /* ------------------------------------------------------------------------------ transfers */
 
-static struct {
+static struct Xfer {
     int active, dir;                /* dir: 0 host -> local, 1 local -> host */
     u32 x, y;                       /* next pixel, relative to the rectangle */
     u8 carry[3];                    /* 24-bit pixels split across calls */
@@ -208,27 +209,12 @@ static void xf_next(u32 rrw, u32 rrh) {
     }
 }
 
-/* the Vulkan GS gets a call's pixels in one go (gs_xfer_write) */
-static u32 vk_vals[4096], vk_n, vk_start;
-static void vk_flush_pixels(void) {
-    if (!vk_n) return;
-    u64 buf = g_gs.bitbltbuf, pos = g_gs.trxpos;
-    gsvk_write((u32)(buf >> 32) & 0x3fffu, (u32)(buf >> 48) & 0x3fu, (u32)(buf >> 56) & 0x3fu,
-               (u32)(pos >> 32) & 0x7ffu, (u32)(pos >> 48) & 0x7ffu, (u32)g_gs.trxreg & 0xfffu, vk_start, vk_vals, vk_n);
-    vk_n = 0;
-}
-
 static void put_pixel(u32 value) {
     u64 buf = g_gs.bitbltbuf, pos = g_gs.trxpos, reg = g_gs.trxreg;
     u32 dbp = (u32)(buf >> 32) & 0x3fffu, dbw = (u32)(buf >> 48) & 0x3fu, dpsm = (u32)(buf >> 56) & 0x3fu;
     u32 dsax = (u32)(pos >> 32) & 0x7ffu, dsay = (u32)(pos >> 48) & 0x7ffu;
     u32 rrw = (u32)reg & 0xfffu, rrh = (u32)(reg >> 32) & 0xfffu;
-    if (g_gsvk) {
-        if (vk_n == sizeof vk_vals / 4) vk_flush_pixels();
-        if (!vk_n) vk_start = xf.y * rrw + xf.x;
-        vk_vals[vk_n++] = value;
-    }
-    if (g_gsvk != 1) gs_write_pixel(dpsm, dbp, dbw, (dsax + xf.x) & 0x7ffu, (dsay + xf.y) & 0x7ffu, value);
+    gs_write_pixel(dpsm, dbp, dbw, (dsax + xf.x) & 0x7ffu, (dsay + xf.y) & 0x7ffu, value);
     xf_next(rrw, rrh);
 }
 
@@ -246,6 +232,7 @@ static u32 get_pixel(void) {
    bottom to top), so an overlapping copy behaves as a sequential one would [guess: the GS copies
    in this order; the manual names DIR as the transmission direction for overlapping areas]. */
 static void local_copy(void) {
+    gs_touched();
     u64 buf = g_gs.bitbltbuf, pos = g_gs.trxpos, reg = g_gs.trxreg;
     u32 sbp = (u32)buf & 0x3fffu, sbw = (u32)(buf >> 16) & 0x3fu, spsm = (u32)(buf >> 24) & 0x3fu;
     u32 dbp = (u32)(buf >> 32) & 0x3fffu, dbw = (u32)(buf >> 48) & 0x3fu, dpsm = (u32)(buf >> 56) & 0x3fu;
@@ -277,14 +264,62 @@ void gs_xfer_start(void) {
     xf.dir = (int)dir;
 }
 
-static void xfer_write(const u8 *data, u32 bytes);
-void gs_xfer_write(const u8 *data, u32 bytes) {
-    xfer_write(data, bytes);
-    if (g_gsvk) vk_flush_pixels();
+/* Pixel i of a call's data, bits (4, 8, 16 or 32) a pixel, the first lowest. These divide the 8-byte units data comes in, so
+   no pixel straddles two calls. */
+static u32 packed_pixel(const u8 *data, u32 bits, u32 i) {
+    u32 v = 0;
+    if (bits == 4) return (data[i / 2] >> (i % 2 * 4)) & 15u;
+    memcpy(&v, data + (size_t)i * (bits / 8), bits / 8);
+    return v;
 }
-static void xfer_write(const u8 *data, u32 bytes) {
+
+/* A call's data for the Vulkan GS, stepping xf as the CPU's loop in gs_xfer_write does. The bytes go as they are and the GPU
+   unpacks them; 24-bit pixels, which straddle words and calls, go as a word each. */
+static void vk_xfer_write(const u8 *data, u32 bytes, u32 bits) {
+    static u32 vals[4096];
+    const u64 buf = g_gs.bitbltbuf, pos = g_gs.trxpos, reg = g_gs.trxreg;
+    const u32 dbp = (u32)(buf >> 32) & 0x3fffu, dbw = (u32)(buf >> 48) & 0x3fu, dpsm = (u32)(buf >> 56) & 0x3fu;
+    const u32 dsax = (u32)(pos >> 32) & 0x7ffu, dsay = (u32)(pos >> 48) & 0x7ffu;
+    u32 rrw = (u32)reg & 0xfffu, rrh = (u32)(reg >> 32) & 0xfffu;
+    if (!rrw) rrw = 1;                                  /* TRXREG changed under the transfer: xf_next takes 0 as it takes 1 */
+    if (!rrh) rrh = 1;
+    const u8 *const end = data + bytes;
+    const u32 have = (u32)(((bits == 24 ? xf.carried : 0) + (u64)bytes) * 8 / bits);
+    for (u32 done = 0, n; done < have && xf.active; done += n) {
+        if (xf.x < rrw) {
+            const u32 left = (xf.y < rrh ? rrh - xf.y : 1) * rrw - xf.x;    /* below the rectangle (TRXREG again) the row still ends */
+            n = have - done < left ? have - done : left;
+            gsvk_write_rect(dbp, dbw, dpsm, dsax, dsay, rrw, xf.y * rrw + xf.x, n);
+        } else {                                        /* right of it: one pixel, then the next row */
+            n = 1;
+            gsvk_write_rect(dbp, dbw, dpsm, (dsax + xf.x) & 0x7ffu, (dsay + xf.y) & 0x7ffu, 1, 0, 1);
+        }
+        if (bits != 24 && !done) gsvk_write(data, n, bits);
+        else for (u32 i = 0, k; i < n; i += k) {
+            for (k = 0; k < sizeof vals / 4 && i + k < n; k++) {
+                if (bits != 24) { vals[k] = packed_pixel(data, bits, done + i + k); continue; }
+                while (xf.carried < 3) xf.carry[xf.carried++] = *data++;
+                vals[k] = xf.carry[0] | ((u32)xf.carry[1] << 8) | ((u32)xf.carry[2] << 16);
+                xf.carried = 0;
+            }
+            gsvk_write(vals, k, 32);
+        }
+        if (xf.x < rrw) { xf.y += (xf.x + n) / rrw; xf.x = (xf.x + n) % rrw; } else { xf.x = 0; xf.y++; }
+        if (!xf.x && xf.y >= rrh) xf.active = 0;
+    }
+    if (bits == 24 && xf.active) while (data < end) xf.carry[xf.carried++] = *data++;
+}
+
+void gs_xfer_write(const u8 *data, u32 bytes) {
+    gs_touched();
     if (!xf.active || xf.dir != 0) return;
     u32 bits = gs_bits_per_pixel((u32)(g_gs.bitbltbuf >> 56) & 0x3fu);
+    if (g_gsvk) {
+        const struct Xfer was = xf;
+        vk_xfer_write(data, bytes, bits);
+        if (g_gsvk == 1) return;
+        xf = was;                                       /* check: the CPU writes the same pixels its own way */
+    }
     if (bits == 24) {
         for (u32 i = 0; i < bytes && xf.active; i++) {
             xf.carry[xf.carried++] = data[i];
@@ -295,13 +330,7 @@ static void xfer_write(const u8 *data, u32 bytes) {
         }
         return;
     }
-    /* 32/16/8/4 bits divide the 8-byte units data comes in, so no pixel straddles two calls */
-    for (u32 bit = 0; bit + bits <= bytes * 8 && xf.active; bit += bits) {
-        u32 v = 0;
-        if (bits == 4) v = (data[bit / 8] >> (bit & 4)) & 15u;
-        else memcpy(&v, data + bit / 8, bits / 8);
-        put_pixel(v);
-    }
+    for (u32 i = 0, n = bytes * 8 / bits; i < n && xf.active; i++) put_pixel(packed_pixel(data, bits, i));
 }
 
 u32 gs_xfer_read(u8 *dst, u32 qwc) {
@@ -387,7 +416,15 @@ u32 gs_clut_color(u32 cpsm, u32 index) {
     return g_gs.clut[index & 511u];
 }
 
-void gs_mem_reset(void) {
+void gs_mem_reset(void) {                /* also gs_reset */
+    gs_touched();
     memset(g_gs_mem, 0, sizeof g_gs_mem);
     memset(&xf, 0, sizeof xf);
+}
+
+/* Recorder and replayer (gs_rec.c): the transfer under way and local memory */
+void gs_mem_state(GsIo io) {
+    gs_touched();                       /* io may be loading it */
+    io(&xf.active, 4); io(&xf.dir, 4); io(&xf.x, 4); io(&xf.y, 4); io(xf.carry, 3); io(&xf.carried, 4);
+    io(g_gs_mem, GS_MEM_SIZE);
 }

@@ -570,7 +570,11 @@ static inline __attribute__((always_inline)) int vu_pair(Run *r, u32 lo, u32 hi,
 
 /* translated programs (gen/vu_progs.c, tools/vuc.py): run() returns 0 if pc isn't one of its
    pairs, else runs to the end (leaving its code through vu_interp_from) */
-typedef struct VuProg { u32 start, size; u64 hash; int (*run)(Run *r, u32 pc); } VuProg;
+/* a routine the game swaps in behind a program (config VU1_OVERLAYS): its place in micro memory and its code */
+typedef struct VuOver { u32 at, size; const u32 *code; } VuOver;
+typedef struct VuProg { u32 start, size; u64 hash; int (*run)(Run *r, u32 pc); const VuOver *over; int nover; } VuProg;
+u32 vu_over(u32 addr);                  /* which of the current program's overlays is loaded at addr, from 1; 0: none it knows */
+void vu_over_find(const VuProg *p);     /* looks at micro memory for them; vu1.c does it before the first run after an upload */
 void vu_interp_from(Run *r, u32 pc, u32 npc, int ending);
 
 /* ---- Scheduled programs (tools/vuc.py schedule()). A run starts with nothing pending (vu_run_begin), and when

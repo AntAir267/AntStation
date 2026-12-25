@@ -19,9 +19,7 @@
      slide       copies inside one buffer, 78 rows up and down, both walking orders, and 3 rows
      odd Q       a mipmapped sprite whose Q an IEEE float calls infinite, NaN, huge or subnormal
      clampabove  a sprite on its own texture whose T lies all above it (CLAMP reads row 0)
-     wave ...    triangle strips over their own buffer (Thrill Drive 3's glow): reading up and left, down and right,
-                 up and right (must stay serial), then 96 single triangles at random distances
-     batchread   a draw reading rows that the next draw (same FRAME) writes
+     gsvk_cases_*.h  more, a file per part of the renderer: uploads, pixels, waves, batches, the shown picture
      random      GSVK_N (default 1000) random operations from seed GSVK_SEED (default 1): single draws
                  and runs of 2-12 draws sharing FRAME/ZBUF/SCISSOR (so they batch) whose textures
                  start at a frame row some of them reach, with random FRAME, ZBUF, TEX0, CLAMP,
@@ -41,6 +39,7 @@
 #include "gif.h"
 #include "gs_vk.h"
 #include <time.h>
+#include <xmmintrin.h>
 
 static int differ_lines;
 extern u64 g_gsvk_waves __attribute__((weak));
@@ -58,9 +57,11 @@ static u32 imr = 0xff00;
 u32 hw_gs_imr(void) { return imr; }
 void hw_set_gs_imr(u32 v) { imr = v; }
 static int presented_w, presented_h;
-static u32 presented_px;
-void video_present_rgba(const u8 *rgba, int w, int h) { presented_w = w; presented_h = h; memcpy(&presented_px, rgba + ((size_t)41 * w + 15) * 4, 4); }
-int movie_active(void) { return 0; }
+static int presented_n;                               /* pictures shown so far */
+static const u8 *presented;                           /* the last one */
+void video_present_rgba(const u8 *rgba, int w, int h) { presented_w = w; presented_h = h; presented = rgba; presented_n++; }
+static int movie_on;
+int movie_active(void) { return movie_on; }
 int giflog_on(void) { return 0; }                     /* PS2_GIFLOG lives in dmac.c */
 u32 g_vu1_entry; u64 g_vu1_prog; int g_vu1_bad; FILE *g_vu1_trace_fp;   /* gs.c's VU1 shard probes (vu1.c) */
 void vu1_trace_arm(u64 prog, u32 entry) { (void)prog; (void)entry; }
@@ -121,12 +122,18 @@ static void frame(u32 fbp, u32 fbw, u32 x1, u32 y1) {
        0x47, 0, 0x42, 0, 0x1a, 1, 0x46, 1);
 }
 
-static int fails;
+/* tests/gsvk.mk small: with tiny arrays a run ends anywhere, so batches can't be counted */
+#ifdef MAX_CMDS
+#define COUNTS 0
+#else
+#define COUNTS 1
+#endif
+static int fails, cases;
 static void verdict(const char *name) {
     int before = differ_lines;
     gsvk_sync();
     int bad = differ_lines != before;
-    fails += bad;
+    cases++; fails += bad;
     printf("gsvk_test: %s %s\n", name, bad ? "FAIL (GPU and CPU differ)" : "ok");
 }
 
@@ -136,16 +143,6 @@ static u32 pick(const u32 *a, u32 n) { return a[rnd() % n]; }
 static u32 fbits(float f) { u32 u; memcpy(&u, &f, 4); return u; }
 static float frand(float lo, float hi) { return lo + (hi - lo) * (float)(rnd() & 0xffff) / 65535.0f; }
 /* base pointers in blocks: small and overlapping, some on the last pages */
-/* a triangle (n = 3) or a strip of two (n = 4) over the w x h buffer it reads, (dx, dy) pixels from where it reads,
-   which is then (du, dv) texels off that; TEX0 is 2^tl a side, STQ with one Q */
-static void self_tri(u32 bp, u32 bw, int w, int h, float dx, float dy, u32 tl, u32 clamp, int linear, u32 abe, int n) {
-    AD(0x06, bp | ((u64)bw << 14) | ((u64)tl << 26) | ((u64)tl << 30) | (1ull << 34), 0x14, linear ? 0x60 : 0, 0x08, clamp, 0x42, 0x44, 0x00, 4 | 0x10 | abe << 6);
-    for (int i = 0; i < n; i++) {
-        const float x = i & 1 ? (float)w : 0, y = i & 2 ? (float)h : 0, sz = (float)(1u << tl);
-        AD(0x01, 0x80808080ull | ((u64)fbits(1.0f) << 32), 0x02, (u64)fbits(x / sz) | ((u64)fbits(y / sz) << 32),
-           0x05, (u64)(u32)((int)OFS + (int)((x + dx) * 16)) | ((u64)(u32)((int)OFS + (int)((y + dy) * 16)) << 16));
-    }
-}
 static u32 rand_block(void) { return PICK(0, 0, 0x20, 0x40, 0x80, 0x100, 0x3FC0, 0x3FE0, 0x3F00, 0x1000); }
 static void rand_upload(void) {
     static u32 px[32 * 32];
@@ -260,13 +257,23 @@ static int run_random(u32 seed, u32 count) {
            (unsigned long long)gd, (unsigned long long)nb, (unsigned long long)lb, (unsigned long long)up);
     printf("gsvk_test: random seed %u, %u operations: %s (%d groups differ), %.1f s\n", seed, count, first_bad < 0 ? "ok" : "FAIL", bad_groups,
            (double)(t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) * 1e-9);
+    cases++;
     return first_bad >= 0;
 }
+
+#include "gsvk_cases_upload.h"
+#include "gsvk_cases_pixel.h"
+#include "gsvk_cases_wave.h"
+#include "gsvk_cases_batch.h"
+#include "gsvk_cases_display.h"
 
 int main(void) {
     setenv("PS2_GS", "check", 1);
     gs_reset();
+    const unsigned csr = _mm_getcsr();
+    _mm_setcsr(0xffc0);                 /* a game starts the GPU GS with the EE's rounding set (main.c); its self-test must not care */
     gsvk_init();
+    _mm_setcsr(csr);
     if (g_gsvk != 2) { printf("gsvk_test: no usable GPU, skipped\n"); return 77; }
 
     /* the last page (block 0x3FE0) and the first two pages (block 0) hold random pixels */
@@ -329,7 +336,7 @@ int main(void) {
     }
     verdict("widecopy");
     if (gsvk_stats) gsvk_stats(&d1, &u1, &b1, &l1);
-    if (d1 - d0 != 10 || b1 - b0 != 1 || u1 != u0) {
+    if (d1 - d0 != 10 || (COUNTS && b1 - b0 != 1) || u1 != u0) {
         fails++; printf("gsvk_test: widecopy FAIL (%d draws in %d batches, %d by the CPU; want 10, 1, 0)\n", (int)(d1 - d0), (int)(b1 - b0), (int)(u1 - u0));
     }
 
@@ -429,7 +436,7 @@ int main(void) {
                0x05, (u64)(OFS + (i & 1 ? 640 * 16 : 0)) | ((u64)(OFS + (i & 2 ? 480 * 16 : 0)) << 16));
         verdict(back ? "triback" : "tricopy");
         if (gsvk_stats) gsvk_stats(&d1, &u1, &b1, &l1);
-        if (d1 - d0 != 2 || b1 - b0 != 1 || u1 != u0) {
+        if (d1 - d0 != 2 || (COUNTS && b1 - b0 != 1) || u1 != u0) {
             fails++; printf("gsvk_test: %s FAIL (%d draws in %d batches, %d by the CPU; want 2, 1, 0)\n", back ? "triback" : "tricopy", (int)(d1 - d0), (int)(b1 - b0), (int)(u1 - u0));
         }
     }
@@ -444,55 +451,15 @@ int main(void) {
        0x03, (u64)(31 * 16 + 8) << 16, 0x05, (u64)(OFS + 64 * 16) | ((u64)(OFS + 32 * 16) << 16));
     verdict("t8hread");
 
-    for (int k = 0; k < 3; k++) {
-        static const char *const nm[3] = { "wave back", "wave ahead", "wave upright" };
-        const u64 w0 = &g_gsvk_waves ? g_gsvk_waves : 0;
-        fill(0x12c0, 10, 64, 480);
-        frame(0x12c0, 10, 639, 479);
-        self_tri(0x12c0, 10, 640, 480, k ? -1.0f : 0.0f, k == 1 ? -1.0f : k ? 1.0f : 0.0f, 10, 5, 1, 1, 4);
-        struct timespec t0, t1;
-        clock_gettime(CLOCK_MONOTONIC, &t0);
-        verdict(nm[k]);
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-        printf("gsvk_test: %s took %.1f ms on the GPU, compared\n", nm[k], (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6);
-        const int got = &g_gsvk_waves ? (int)(g_gsvk_waves - w0) : -1, want = k < 2 ? 2 : 0;
-        if (got != want) { fails++; printf("gsvk_test: %s FAIL (%d triangles in waves, want %d)\n", nm[k], got, want); }
-    }
-    {
-        const u64 w0 = &g_gsvk_waves ? g_gsvk_waves : 0;
-        int bad = 0;
-        for (int k = 0; k < 96; k++) {
-            fill(0, 1, 64, 96);
-            frame(0, 1, 63, 95);
-            const float dx = (float)((int)(rnd() % 65) - 32) / 16.0f, dy = (float)((int)(rnd() % 65) - 32) / 16.0f;
-            const u32 clamp = PICK(0, 5, 5, 10 | (3u << 4) | (50u << 14)) , lin = rnd() & 1, abe = rnd() & 1, n = 3 + (rnd() & 1);
-            self_tri(PICK(0, 0, 0x20), 1, 20 + (int)(rnd() % 44), 20 + (int)(rnd() % 44), k % 3 ? dx : (float)(int)dx, k % 3 ? dy : (float)(int)dy, 6, clamp, (int)lin, abe, (int)n);
-            const int b4 = differ_lines;
-            gsvk_sync();
-            if (differ_lines != b4) { bad++; printf("gsvk_test: wave random %d differs: dx %g dy %g clamp %#x linear %u\n", k, dx, dy, clamp, lin); }
-        }
-        const int got = &g_gsvk_waves ? (int)(g_gsvk_waves - w0) : -1;
-        fails += bad != 0 || got < 10;
-        printf("gsvk_test: wave random %s (%d differ, %d triangles in waves)\n", bad || got < 10 ? "FAIL" : "ok", bad, got);
-    }
-
-    /* draw A reads a texture lying on frame rows 32-63 and writes rows 0-31; draw B (same FRAME,
-       no texture) writes rows 32-63. They batch only if the batch keeps A's reads: in one dispatch
-       A's pixels could read B's output (PS2_GSVK_REVERSE=1 makes them) */
-    frame(0x2000, 1, 63, 63);
-    fill(0x2000, 1, 64, 64);
-    u64 texb = 0x2020 | (1ull << 14) | ((u64)PSMCT32 << 20) | (6ull << 26) | (5ull << 30) | (1ull << 34) | (1ull << 35);
-    AD(0x06, texb, 0x14, 0, 0x08, 0,
-       0x00, 6 | 0x10 | 0x100,
-       0x03, 0, 0x05, (u64)OFS | ((u64)OFS << 16),
-       0x03, (u64)(64 * 16) | ((u64)(32 * 16) << 16), 0x05, (u64)(OFS + 64 * 16) | ((u64)(OFS + 32 * 16) << 16),
-       0x00, 6,
-       0x01, 0x80ff00ffull, 0x05, (u64)OFS | ((u64)(OFS + 32 * 16) << 16),
-       0x05, (u64)(OFS + 64 * 16) | ((u64)(OFS + 64 * 16) << 16));
-    verdict("batchread");
+    /* a file per part of the renderer (runtime/GSVK.md, "Who owns what") */
+    cases_upload();
+    cases_pixel();
+    cases_wave();
+    cases_batch();
+    cases_display();
 
     const char *se = getenv("GSVK_SEED"), *ne = getenv("GSVK_N");
     fails += run_random(se ? (u32)strtoul(se, NULL, 0) : 1u, ne ? (u32)strtoul(ne, NULL, 0) : 1000u);
-    printf("gsvk_test: 31 cases, %d failed\n", fails);
+    printf("gsvk_test: %d cases, %d failed\n", cases, fails);
     return fails != 0;
 }

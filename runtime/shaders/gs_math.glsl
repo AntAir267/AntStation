@@ -1,13 +1,21 @@
-/* Double-precision helpers shared by gs_draw.comp and gs_selftest.comp (gs_vk.c).
-   ddiv: a / b correctly rounded, as the CPU's divsd gives it. A GPU's double divide needn't round
+/* Double-precision division shared by gs_draw.comp, gs_wave.comp and gs_selftest.comp (gs_vk.c).
+   ddiv: a / b correctly rounded, as the CPU's divsd gives it. A GPU's own double divide needn't round
    correctly, and a GPU's fma() needn't be fused either [verified 2026-12-21: RADV, Mesa 26.2.4, on
    an RDNA 3.5 GPU and an R7 200: 177 of 8192 fma() results off by an ulp, which made the old fma-based ddiv
-   wrong in 910 cases and moved a texel in TXR0's VBLANK 633 text]. So only plain, unfused (precise)
-   multiplies and adds are used: Newton steps from a float reciprocal get within a couple of ulps;
-   the exact remainder a - b*q comes from Dekker's product (Veltkamp splitting); one correction
-   step, then of q and its neighbours the one with the smallest exact remainder wins. Every
-   intermediate is precise so the compiler can't fuse or reorder (NIR may rewrite inexact maths).
+   wrong in 910 cases and moved a texel in TXR0's VBLANK 633 text]. So there are three versions, and gs_vk.c
+   pick_divide takes the first that passes the self-test on this GPU, at every start:
+     DIV_GPU     the GPU's own divide
+     DIV_PROVEN  worked out here from plain, unfused (precise) multiplies and adds: Newton steps from a float reciprocal
+                 get within a couple of ulps, and one correction step nearly always lands on the answer. The exact
+                 remainder a - b*q, from Dekker's product (Veltkamp splitting), proves it: under half an ulp of q
+                 times b. Where it doesn't, q's neighbours are tried, and the smallest exact remainder wins.
+     DIV_SEARCH  the same without the proof: the neighbours are always tried
+   Every intermediate is precise so the compiler can't fuse or reorder (NIR may rewrite inexact maths).
    Valid for the GS's magnitudes (|values| well under 2^996, no subnormal quotients). */
+#define DIV_GPU 0u
+#define DIV_PROVEN 1u
+#define DIV_SEARCH 2u
+layout(constant_id = 0) const uint DIV = DIV_SEARCH;
 
 /* exact b*q - p for p = b*q rounded (Dekker / Veltkamp) */
 double prod_err(double b, double q, double p) {
@@ -29,6 +37,7 @@ double rem_exact(double a, double b, double q) {
 }
 
 double ddiv(double a, double b) {
+    if (DIV == DIV_GPU) { precise double n = a / b; return n; }
     if (a == 0.0LF) return a / b;
     /* past 2^+-120 a float can't hold b or its reciprocal (Q interpolated from tiny ones gets there): scale both by the
        power of two that brings b into 1..2, exact */
@@ -49,6 +58,11 @@ double ddiv(double a, double b) {
     q = q2;
     int64_t bits = doubleBitsToInt64(q);
     double best = q, bestr = abs(rem_exact(a, b, q));
+    if (DIV == DIV_PROVEN) {
+        /* strictly under: a tie goes to the search, and so does a power of two, whose gap below is half as wide */
+        double ulp = int64BitsToDouble((bits & 0x7ff0000000000000l) - (52l << 52));
+        if ((bits & 0xfffffffffffffl) != 0l && bestr + bestr < ulp * abs(b)) return q;
+    }
     for (int k = -2; k <= 2; k++) {
         if (k == 0) continue;
         double c = int64BitsToDouble(bits + int64_t(k));

@@ -74,7 +74,9 @@ static void video_init_window(int want_headless, const char *dump, int every) {
     VKC(vkCreateFence(dev, &fi, NULL, &fence));
     VkSemaphoreCreateInfo smi = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
     VKC(vkCreateSemaphore(dev, &smi, NULL, &acquired));
-    ant_vk_swapchain(1, 0, 0);
+    /* Not plain FIFO: a game shows 59.94 pictures a second, so on a 60 Hz screen a full queue
+       takes about 17 s to give back one place, and every present until then blocks the game. */
+    ant_vk_swapchain(ANT_VK_MAILBOX_ELSE_FIFO, 0, 0);
 }
 
 static void frame_resources(int w, int h) {

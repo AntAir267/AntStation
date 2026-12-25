@@ -9,9 +9,9 @@ The program on the disc is encrypted and this project holds no way to decrypt it
 own, does it when it boots the disc, with its "dump decrypted EBOOT" setting on (given in a private
 config here, so the player's PPSSPP settings aren't touched). Or --elf names a dump they already have.
 
-Exit codes: 0 done, 2 not the supported disc, 3 no PPSSPP found, 4 PPSSPP gave no dump, 5 wrong dump.
+Exit codes: 0 done, 1 a file error, 2 not the supported disc, 3 no PPSSPP found, 4 PPSSPP gave no dump, 5 wrong dump.
 """
-import hashlib, os, shutil, subprocess, sys, tempfile, time
+import filecmp, hashlib, os, shutil, subprocess, sys, tempfile, time
 
 GAME = {}     # the game's config/game.py: TITLE, GAME_ID, ISO_SHA256, ELF_SHA256, ELF_SIZE
 
@@ -30,12 +30,64 @@ def sha256(path, limit=None):
     return h.hexdigest()
 
 
+# What a player already has is never deleted or written over: a folder of ours that is a link becomes a real folder (what it
+# led to stays), a new file is finished under a name of its own and then moved into place, and another disc image that
+# was in its place is kept as NAME.old. (Until v0.15.0 the PSP set-up could delete the image it was given through a linked disc/.)
+def own_dir(path):
+    if os.path.islink(path):
+        os.unlink(path)
+    os.makedirs(path, exist_ok=True)
+
+
+def put(path, write):
+    tmp = tempfile.mkdtemp(prefix='.new-', dir=os.path.dirname(path))
+    try:
+        new = os.path.join(tmp, 'file')
+        write(new)
+        os.replace(new, path)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def write_bytes(data):
+    def w(new):
+        with open(new, 'wb') as o:
+            o.write(data)
+    return w
+
+
+def link_or_copy(src):
+    def w(new):
+        try:
+            os.link(src, new)
+        except OSError:
+            print('copying the disc image', flush=True)
+            shutil.copyfile(src, new)
+            if not filecmp.cmp(src, new, shallow=False):
+                raise OSError('the copy of the disc image came out wrong')
+    return w
+
+
+def keep_image(iso, keep):
+    """The image iso (a real path) as the file keep: a hard link, else a copy"""
+    if os.path.isfile(keep) and not os.path.islink(keep):
+        if os.path.samefile(iso, keep) or filecmp.cmp(iso, keep, shallow=False):
+            return
+        old, n = keep + '.old', 1
+        while os.path.lexists(old):
+            n += 1
+            old = '%s.old%d' % (keep, n)
+        os.rename(keep, old)
+        print('Another disc image was there. It is kept as %s.' % old, flush=True)
+    put(keep, link_or_copy(iso))
+
+
 def check_dump(src, out):
     """A dump may have padding after the program: only its first ELF_SIZE bytes count."""
     if os.path.getsize(src) < GAME["ELF_SIZE"] or sha256(src, GAME["ELF_SIZE"]) != GAME["ELF_SHA256"]:
         return False
-    with open(src, 'rb') as f, open(out, 'wb') as o:
-        o.write(f.read(GAME["ELF_SIZE"]))
+    with open(src, 'rb') as f:
+        put(out, write_bytes(f.read(GAME["ELF_SIZE"])))
     return True
 
 
@@ -100,24 +152,19 @@ def main():
         i = a.index('--elf')
         elf_arg = a[i + 1]
         del a[i:i + 2]
-    iso, user = a[0], a[1]
+    iso, user = os.path.realpath(a[0]), a[1]      # (real paths: they may be reached through a link that goes away below)
+    if elf_arg:
+        elf_arg = os.path.realpath(elf_arg)
     print('checking the disc image', flush=True)
     if sha256(iso) != GAME["ISO_SHA256"]:
         print('This disc image is not the supported one: %s.' % GAME['TITLE'])
         return 2
     disc = os.path.join(user, 'disc')
-    os.makedirs(disc, exist_ok=True)
+    own_dir(disc)
     keep = os.path.join(disc, 'game.iso')
-    if os.path.abspath(iso) != os.path.abspath(keep):
-        if os.path.exists(keep):
-            os.remove(keep)
-        try:
-            os.link(iso, keep)
-        except OSError:
-            print('copying the disc image', flush=True)
-            shutil.copyfile(iso, keep)
+    keep_image(iso, keep)
     elfdir = os.path.join(user, 'elf')
-    os.makedirs(elfdir, exist_ok=True)
+    own_dir(elfdir)
     out = os.path.join(elfdir, 'EBOOT.elf')
     if os.path.exists(out) and sha256(out) == GAME["ELF_SHA256"]:
         return 0
@@ -141,4 +188,8 @@ def main():
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except OSError as e:
+        print('Could not set up the game: %s' % e)
+        sys.exit(1)

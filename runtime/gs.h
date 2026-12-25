@@ -49,7 +49,7 @@ extern u8 g_gs_mem[GS_MEM_SIZE];
 u32 gs_bits_per_pixel(u32 psm);
 void gs_page_size(u32 psm, u32 *w, u32 *h);
 u32 gs_read_pixel(u32 psm, u32 bp, u32 bw, u32 x, u32 y);        /* bp in 256-byte blocks, bw in 64 pixels */
-void gs_write_pixel(u32 psm, u32 bp, u32 bw, u32 x, u32 y, u32 value);
+void gs_write_pixel(u32 psm, u32 bp, u32 bw, u32 x, u32 y, u32 value);     /* the caller says gs_touched(), once for all its pixels */
 void gs_xfer_start(void);                       /* TRXDIR written: begin the transfer it names */
 void gs_xfer_write(const u8 *data, u32 bytes);  /* host -> local data (IMAGE, HWREG) */
 u32 gs_xfer_read(u8 *dst, u32 qwc);             /* local -> host: qwords that carried pixels */
@@ -68,6 +68,12 @@ void gs_draw(const GsVertex *v, int count);     /* one primitive of g_gs.prim's 
    the software and the Vulkan GS draw what the hook leaves. */
 extern void (*g_gs_prim_hook)(GsVertex *v, int count);
 extern void (*g_gs_prim_done)(void);
+
+/* gs.c: something may have changed what GS memory shows. Every writer of it calls this: drawing, transfers, local copies, a
+   reset, loading a state, gsvk_upload. A new writer must too: a picture kept from the last VBLANK is only good while this
+   hasn't been called. */
+extern int g_gs_touched;                        /* 1 after any call; whoever keeps a picture clears it */
+void gs_touched(void);
 
 /* gs.c: registers */
 void gs_write_reg(u32 reg, u64 value);          /* A+D / REGLIST register write */

@@ -4,7 +4,8 @@
      vu_prog_check DUMPDIR [TRIALS]      (DUMPDIR from `vuc.py ELF --dump DUMPDIR`)
    Build: clang -I runtime tests/vu_prog_check.c runtime/vu1.c <game>/gen/vu_progs.c -lm
    vu_prog_check --state FILE: replay a lockstep difference (final states; -DVU_TRACE adds a per-pair
-   trace and the first pair that differs), see state_mode. */
+   trace and the first pair that differs), see state_mode. -DVU_TRACE also counts the runs through swapped-in routines.
+   VPC_SESSION=1: also runs the programs through vu_run, one upload after another (session()). */
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,7 +47,9 @@ static int differ(const Snap *a, const Snap *b, char *why) {
 
 static FILE *trace_fp;
 #ifdef VU_TRACE
+static u32 over_from = ~0u; static int in_over;     /* a run went through a swapped-in routine */
 void vu_trace_line(const Run *r, u32 pc, u32 lo, u32 hi) {
+    if (pc >= over_from) in_over = 1;
     if (!trace_fp) return;
     const VU *v = r->v;
     fprintf(trace_fp, "%04x %08x %08x t%u clip %06x mac %04x st %04x q %08x vi", pc, hi, lo, r->t, r->cur_clip, r->cur_mac & 0xffff, r->cur_stat & 0xfff, *(const u32 *)&v->q);
@@ -74,6 +77,7 @@ static int state_mode(const char *file) {
         u64 h = 1469598103934665603ull; for (u32 j = 0; j < vu_progs[i].size; j++) { h ^= micro[vu_progs[i].start + j]; h *= 1099511628211ull; }
         if (h == vu_progs[i].hash) { k = i; break; } }
     if (k < 0) { fprintf(stderr, "no translated program at %04x\n", e); return 2; }
+    vu_over_find(&vu_progs[k]);
     static char *ta, *tb; size_t la = 0, lb = 0; Run r;
     static Snap sa, sb; char why[96] = "";
     *v = saved; trace_fp = open_memstream(&ta, &la); kick_hash = 0; kicks = 0;
@@ -103,6 +107,44 @@ static int state_mode(const char *file) {
     return 0;
 }
 
+/* Through vu_run, as a game does it: programs uploaded one after another, those that don't overlap staying side by side,
+   and routines swapped in behind a program between its runs. Every run must find its translated program and give what the
+   interpreter gives. */
+static struct { int k; unsigned entry; size_t size; u8 micro[16384]; } images[64]; static int nimages;
+static int session_run(int k, unsigned e, unsigned r5) {
+    extern u64 g_vif_stats[8]; extern int g_vu_interp;
+    static Snap a, b, base; char why[96] = "";
+    VU *v = &g_vu[1];
+    for (int i = 1; i < 32; i++) for (int j = 0; j < 4; j++) v->vf[i].f[j] = rf();
+    for (int i = 1; i < 16; i++) v->vi[i] = (u16)(rnd() & 15);
+    v->vi[5] = (u16)r5; v->status = v->mac = v->clip = 0; v->q = v->p = 1; kick_hash = 0; kicks = 0; snap(&base);
+    g_vu_interp = 1; vu_run(1, e); g_vu_interp = 0; snap(&a);
+    *v = base.v; memcpy(v->data, base.data, 16384); kick_hash = 0; kicks = 0;
+    const u64 before = g_vif_stats[5];
+    vu_run(1, e); snap(&b);
+    if (g_vif_stats[5] == before) { printf("FAIL session: program %d entry %04x ran in the interpreter\n", k, e); return 1; }
+    if (differ(&a, &b, why)) { printf("FAIL session: program %d entry %04x: %s\n", k, e, why); return 1; }
+    return 0;
+}
+static int session(void) {
+    int runs = 0, bad = 0; VU *v = &g_vu[1];
+    for (int i = 0; i < nimages; i++) for (int j = 0; j < nimages; j++) {
+        const VuProg *p = &vu_progs[images[i].k], *q = &vu_progs[images[j].k];
+        const int same = images[i].k == images[j].k, apart = p->start + p->size <= q->start || q->start + q->size <= p->start;
+        if (i == j || !(apart || (same && p->nover))) continue;
+        memcpy(v->micro + p->start, images[i].micro + p->start, images[i].size); vu_micro_written(1, p->start, (u32)images[i].size);
+        bad += session_run(images[i].k, images[i].entry, 0); runs++;
+        if (same) {                     /* the other image's routines only */
+            const u32 end = p->start + p->size;
+            memcpy(v->micro + end, images[j].micro + end, images[j].size - p->size); vu_micro_written(1, end, (u32)(images[j].size - p->size));
+        } else { memcpy(v->micro + q->start, images[j].micro + q->start, images[j].size); vu_micro_written(1, q->start, (u32)images[j].size); }
+        bad += session_run(images[j].k, images[j].entry, 0); runs++;
+        if (!same && images[i].size == p->size && images[j].size == q->size) { bad += session_run(images[i].k, images[i].entry, 0); runs++; }
+    }
+    printf("session: %d runs, %d bad\n", runs, bad);
+    return bad;
+}
+
 int main(int argc, char **argv) {
     _mm_setcsr((_mm_getcsr() & ~_MM_ROUND_MASK) | _MM_ROUND_TOWARD_ZERO | _MM_FLUSH_ZERO_ON | _MM_DENORMALS_ZERO_ON);
     { const char *c = getenv("VPC_MXCSR"); if (c) _mm_setcsr((unsigned)strtoul(c, NULL, 0)); }   /* test another float mode */
@@ -122,13 +164,26 @@ int main(int argc, char **argv) {
         char bin[600]; snprintf(bin, sizeof bin, "%s/%s.bin", argv[1], name);
         FILE *b2 = fopen(bin, "rb"); if (!b2) { perror(bin); return 2; }
         memset(v->micro, 0, v->micro_size);
-        size_t n = fread(v->micro + start, 1, v->micro_size - start, b2); fclose(b2); (void)n;
+        size_t n = fread(v->micro + start, 1, v->micro_size - start, b2); fclose(b2);
+        if (nimages < 64 && getenv("VPC_SESSION")) {
+            images[nimages].k = k; images[nimages].entry = start; images[nimages].size = n;
+            memcpy(images[nimages++].micro, v->micro, 16384);
+        }
         int ok = 0, bad = 0;
+        /* "@ values": the image has swapped-in routines, reached through addresses in registers and memory */
+        unsigned leads[32]; int nleads = 0, used2;
+        char *at = strchr(line, '@');
+        if (at) { *at++ = 0; while (nleads < 32 && sscanf(at, " %x%n", &leads[nleads], &used2) == 1) { nleads++; at += used2; } }
+        vu_over_find(&vu_progs[k]);
+        const int away = runaways; int through = 0;
+#ifdef VU_TRACE
+        over_from = nleads ? vu_progs[k].start + vu_progs[k].size : ~0u;
+#endif
         for (char *p = line + off; ; ) {
             unsigned e; int used;
             if (sscanf(p, " %x%n", &e, &used) < 1) break;
             p += used;
-            for (int t = 0; t < trials; t++) {
+            for (int t = 0; t < (nleads ? (trials + 3) / 4 : trials); t++) {
                 for (int i = 1; i < 32; i++) for (int j = 0; j < 4; j++) v->vf[i].f[j] = rf();
                 for (int j = 0; j < 4; j++) v->acc.f[j] = rf();
                 for (int i = 1; i < 16; i++) v->vi[i] = (u16)(rnd() & (t & 1 ? 15 : 0x3ff));      /* odd trials: small counts, so loops end */
@@ -139,11 +194,21 @@ int main(int argc, char **argv) {
                     memcpy(v->data + i * 4, &x, 4);
                     if ((t & 1) && (rnd() & 3)) memcpy(v->data + i * 4, &n, 4);
                 }
+                if (nleads) {
+                    for (int i = 1; i < 16; i++) if (!(rnd() & 7)) v->vi[i] = (u16)leads[rnd() % (unsigned)nleads];
+                    for (int i = 0; i < 4096; i++) if (!(rnd() & 3)) { u32 n2 = leads[rnd() % (unsigned)nleads]; memcpy(v->data + i * 4, &n2, 4); }
+                }
                 kick_hash = 0; kicks = 0;
                 snap(&base);
                 Run r;
+#ifdef VU_TRACE
+                in_over = 0;
+#endif
                 vu_run_begin(&r, v); vu_interp_from(&r, e, (e + 8) & 0x3fff, 0); vu_run_end(&r, v);
                 const u32 cycles = r.t; const int runaway = r.steps > 4000000;
+#ifdef VU_TRACE
+                through += in_over && !runaway;
+#endif
                 snap(&a);
                 *v = base.v; memcpy(v->data, base.data, 16384); kick_hash = 0; kicks = 0;
                 vu_run_begin(&r, v);
@@ -181,8 +246,13 @@ int main(int argc, char **argv) {
                 else ok++;
             }
         }
-        printf("%s: %d runs match, %d differ\n", name, ok, bad);
+        printf("%s: %d runs match, %d differ, %d of them never ended", name, ok, bad, runaways - away);
+#ifdef VU_TRACE
+        if (nleads) printf("; %d that ended went through a swapped-in routine", through);
+#endif
+        (void)through; putchar('\n');
     }
+    if (nimages) fails += session();
     if (!runs) printf("nothing was run: no programs, entries or trials\n");
     printf("%s: %d runs, %d differ (%d never ended and weren't compared)\n", fails || !runs ? "FAIL" : "PASS", runs, fails, runaways);
     return fails || !runs;

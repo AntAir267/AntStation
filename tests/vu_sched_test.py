@@ -7,7 +7,10 @@ interpreter. Writes OUTDIR/vu_progs.c and the dump it reads (progs.txt, *.bin).
                 that isn't the following pair
     wrap        the same from a program that fills micro memory: a branch in its last pair, whose delay
                 slot is the first pair, itself a branch
-    early       a computed jump in a run's second pair, with clip and MAC flags not visible yet"""
+    early       a computed jump in a run's second pair, with clip and MAC flags not visible yet
+    swap        calls a routine at each of two places, with the link set by hand; three routines take turns there, two alike
+                but for one pair, and leave flags and results under way for the caller. Also with one nobody listed
+    beside      at another address, so it and any of the short ones are in micro memory together"""
 import os, struct, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'tools'))
 import vuc
@@ -34,11 +37,25 @@ fcget, fmand = (lambda t: 0x1c << 25 | t << 16), (lambda t, s: 0x1a << 25 | t <<
 EARLY = [(iaddiu(5, 0, 8), add(9, 1, 2)), (jr(5), clip(1, 2)), (NOP, clip(3, 4)), (NOP, UNOP), (NOP, UNOP | E), (NOP, UNOP), (NOP, UNOP), (NOP, UNOP),
          (fmand(2, 8), add(10, 3, 4)), (fcget(1), UNOP), (fcget(3), clip(5, 6)), (fmand(4, 8), UNOP), (fcget(6), UNOP), (fmand(7, 8), UNOP),
          (fcget(9), UNOP | E), (fcget(10), UNOP)]
-progs = [(n, 0, b''.join(struct.pack('<II', *p) for p in code)) for n, code in (('jumpjump', JUMPJUMP), ('wrap', WRAP), ('early', EARLY))]
+SWAP = [(iaddiu(5, 0, 32), UNOP), (jr(5), UNOP), (iaddiu(15, 0, 3), clip(7, 8)),
+        (fcget(1), add(11, 9, 10)), (iaddiu(5, 0, 48), UNOP), (jr(5), clip(1, 2)), (iaddiu(15, 0, 7), UNOP),
+        (fmand(2, 8), add(12, 9, 11)), (fcget(3), UNOP), (fcget(4), UNOP | E), (fcget(6), UNOP)]
+OVER = [[(iaddiu(7, 7, 1), add(9, 1, 2)), (jr(15), clip(3, 4)), (fcget(9), add(10, 9, 3))],
+        [(iaddiu(7, 7, 1), add(9, 1, 2)), (jr(15), clip(4, 3)), (fcget(9), add(10, 9, 3))],
+        [(NOP, UNOP), (iaddiu(10, 0, 1), add(9, 4, 5)), (b(2, 4), clip(5, 6)), (NOP, UNOP), (fmand(11, 8), add(10, 1, 9)), (jr(15), UNOP), (NOP, clip(1, 9))]]
+pack = lambda code: b''.join(struct.pack('<II', *p) for p in code)
+progs = [(n, 0, pack(code)) for n, code in (('jumpjump', JUMPJUMP), ('wrap', WRAP), ('early', EARLY), ('swap', SWAP))]
+progs.append(('beside', 0x1000, pack([(iaddiu(1, 1, 5), UNOP | E), (NOP, UNOP)])))
+swap = vuc.fnv(progs[-2][2])
+vuc.overlays = lambda *_: {swap: [(a * 8, 8 * len(o), pack(o)) for o in OVER for a in (32, 48)]}
+vuc.entries = lambda *_: {swap: [(j * 8, a * 8) for j in (1, 5) for a in (32, 48)]}
 vuc.Elf = lambda path: None
 vuc.programs = lambda *_: progs
 out = sys.argv[1]
 sys.argv = ['vuc.py', '-', out, '--dump', out]
 vuc.main()
+# without a routine the jumps land in empty memory, and a run never ends
+lines = [l for l in open(os.path.join(out, 'progs.txt')) if l.split()[1] != 'swap']
+open(os.path.join(out, 'progs.txt'), 'w').writelines(lines)
 sys.argv = ['vuc.py', '-', out]
 vuc.main()

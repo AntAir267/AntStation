@@ -24,15 +24,22 @@ void io_init(const char *disc, const char *save, const char *data) {
     /* umd0: is the whole disc, addressed in 2048-byte sectors: the game reads its big archive so */
     char dir[600];
     snprintf(dir, sizeof dir, "%s/disc", data);
+    /* set-up keeps the player's image as game.iso (psp/tools/install.py); without one, the first .iso by name: a folder's own
+       order differs from PC to PC, and another game's image may be in there */
+    char best[256] = "";
     DIR *d = opendir(dir);
     g_iso[0] = 0;
     if (d) {
         struct dirent *e;
         while ((e = readdir(d))) {
             size_t n = strlen(e->d_name);
-            if (n > 4 && !strcasecmp(e->d_name + n - 4, ".iso")) { snprintf(g_iso, sizeof g_iso, "%s/%s", dir, e->d_name); break; }
+            if (n <= 4 || strcasecmp(e->d_name + n - 4, ".iso")) continue;
+            if (strcmp(e->d_name, "game.iso") && best[0] && strcmp(e->d_name, best) >= 0) continue;
+            snprintf(best, sizeof best, "%s", e->d_name);
+            if (!strcmp(best, "game.iso")) break;
         }
         closedir(d);
+        if (best[0]) snprintf(g_iso, sizeof g_iso, "%s/%s", dir, best);
     }
     if (!g_iso[0]) LOG("no disc image in %s", dir);
 }

@@ -15,6 +15,7 @@
 #include "kernel.h"
 #include "gif.h"
 #include "gs.h"
+#include "gs_rec.h"
 
 typedef struct GifPath {
     int active, eop;
@@ -93,7 +94,8 @@ u64 g_gif_stats[4];                      /* PS2_GS_STATS: [1] XGKICKs, [2]/[3] q
 extern int giflog_on(void);
 static void path3_flow(void);
 
-void gif_path1(const u8 *vu1_mem, u32 qw_addr) {
+/* returns the qwords the packet took, for the recorder (gs_rec.c) */
+static u32 path1(const u8 *vu1_mem, u32 qw_addr) {
     g_gif_stats[1]++;
     if (giflog_on()) LOG("giflog PATH1 kick at %#x", qw_addr & 0x3ffu);
     path3_flow();
@@ -110,16 +112,25 @@ void gif_path1(const u8 *vu1_mem, u32 qw_addr) {
             addr = (addr + used) & 0x3ffu;
             seen += used;
         }
-        if (!p->active && p->eop) return;
+        if (!p->active && p->eop) return seen;
     }
     /* No end within one pass over VU1 memory: not a packet (vertex data read as a tag). Cut it so
        the next kick starts afresh (as the original's end_runaway_kick does). */
     static int told;
     if (!told++) LOG("gif: XGKICK at qword %#x did not end within VU1 memory; cut", qw_addr & 0x3ffu);
     p->active = 0;
+    return 1024;
+}
+void gif_path1(const u8 *vu1_mem, u32 qw_addr) {
+    if (GS_REC_ON) { gs_rec_path1(vu1_mem, qw_addr, path1); return; }
+    path1(vu1_mem, qw_addr);
 }
 
-void gif_path2(const u8 *qw, u32 qwc) { g_gif_stats[2] += qwc; if (giflog_on()) LOG("giflog PATH2 %u qwords", qwc); path3_flow(); gif_stream(&paths[2], qw, qwc); }
+static void path2(const u8 *qw, u32 qwc) { g_gif_stats[2] += qwc; if (giflog_on()) LOG("giflog PATH2 %u qwords", qwc); path3_flow(); gif_stream(&paths[2], qw, qwc); }
+void gif_path2(const u8 *qw, u32 qwc) {
+    if (GS_REC_ON) { gs_rec_data(GSR_PATH2, qw, qwc, path2); return; }
+    path2(qw, qwc);
+}
 /* PATH3 under VIF1's MSKPATH3, as ps2-native-recomp's gif.cpp models it (MIT, see the header):
    while the mask is up the GIF leaves channel 2's data waiting, and a mask raised while a packet is
    under way stops PATH3 at the packet's end (EOP). Games stream textures through a few slots of GS
@@ -152,7 +163,7 @@ static void path3_flow(void) {
     if (q3_flowing && !path3_masked) { q3_flowing = 0; path3_pump(0); }
 }
 
-void gif_write_path3(const u8 *qw, u32 qwc) {
+static void path3(const u8 *qw, u32 qwc) {
     g_gif_stats[3] += qwc;
     path3_flow();
     if (!path3_masked && q3.head == q3.len) {           /* nothing waiting: straight through, as before */
@@ -180,21 +191,37 @@ void gif_write_path3(const u8 *qw, u32 qwc) {
     q3.len += qwc;
     path3_pump(0);                                      /* the part of a packet under way still goes */
 }
+void gif_write_path3(const u8 *qw, u32 qwc) {
+    if (GS_REC_ON) { gs_rec_data(GSR_PATH3, qw, qwc, path3); return; }
+    path3(qw, qwc);
+}
 
-void gif_mask_path3(int on) {
-    if (giflog_on()) LOG("giflog MSKPATH3 %d (%u qwords queued)", on, q3.len - q3.head);
+static u32 mask_path3(u32 on, u64 v) {
+    (void)v;
+    if (giflog_on()) LOG("giflog MSKPATH3 %u (%u qwords queued)", on, q3.len - q3.head);
     int was = path3_masked;
-    path3_masked = on;
+    path3_masked = (int)on;
     if (was && !on && q3.head < q3.len) {               /* the packet that starts now gets through */
         path3_pump(1);
         q3_flowing = q3.head < q3.len;
     }
+    return 0;
+}
+void gif_mask_path3(int on) {
+    if (GS_REC_ON) { gs_rec_call(GSR_MASK3, (u32)on, 0, mask_path3); return; }
+    mask_path3((u32)on, 0);
 }
 
 /* VIF1 went idle (its DMA ended): with the mask down, everything held goes. */
-void gif_vif1_idle(void) {
+static u32 vif1_idle(u32 a, u64 v) {
+    (void)a; (void)v;
     q3_flowing = 0;
     if (!path3_masked) path3_pump(0);
+    return 0;
+}
+void gif_vif1_idle(void) {
+    if (GS_REC_ON) { gs_rec_call(GSR_VIF1_IDLE, 0, 0, vif1_idle); return; }
+    vif1_idle(0, 0);
 }
 
 /* GIF_STAT (0x10003020): M3P while masked, and the FIFO full (FQC 16) since channel 2's data is
@@ -202,10 +229,33 @@ void gif_vif1_idle(void) {
 u32 gif_stat(void) { return path3_masked ? (2u | (16u << 24)) : 0u; }
 
 int gif_path3_waiting(void) { return q3.head < q3.len; }   /* qwords queued behind MSKPATH3 */
-u32 gif_read_local(u8 *dst, u32 qwc) { return gs_xfer_read(dst, qwc); }
+u32 gif_read_local(u8 *dst, u32 qwc) {
+    if (GS_REC_ON) return gs_rec_read(dst, qwc, gs_xfer_read);
+    return gs_xfer_read(dst, qwc);
+}
 
 void gif_reset(void) {
     memset(paths, 0, sizeof paths);
     path3_masked = 0;
     q3.head = q3.len = 0; q3.at_boundary = 1; q3_flowing = 0;
+}
+
+/* Recorder and replayer (gs_rec.c): everything above that outlives a call, in a fixed order */
+void gif_state(GsIo io) {
+    for (int i = 0; i < 4; i++) {
+        GifPath *p = &paths[i];
+        io(&p->active, 4); io(&p->eop, 4); io(&p->nloop, 4); io(&p->loop, 4);
+        io(&p->nreg, 4); io(&p->reg, 4); io(&p->flg, 4); io(&p->regs, 8);
+    }
+    io(&path3_masked, 4); io(&q3_flowing, 4); io(&q3.at_boundary, 4); io(&q3.started, 4);
+    u32 waiting = q3.len - q3.head;
+    if (q3.head) { memmove(q3.buf, q3.buf + (size_t)q3.head * 16, (size_t)waiting * 16); q3.head = 0; q3.len = waiting; }
+    io(&waiting, 4);
+    if (waiting > q3.cap) {                             /* only when loading */
+        u8 *nb = realloc(q3.buf, (size_t)waiting * 16);
+        if (!nb) fatal("gif: no memory for the PATH3 queue (%u qwords)", waiting);
+        q3.buf = nb; q3.cap = waiting;
+    }
+    q3.len = waiting;
+    if (waiting) io(q3.buf, (size_t)waiting * 16);
 }

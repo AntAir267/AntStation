@@ -40,10 +40,12 @@ void gsvk_upload(void) {}
 int gsvk_check_each(void) { return 0; }
 const u8 *gsvk_gpu_mem(void) { return 0; }
 void gsvk_draw(const u32 *a, const u32 *b, u32 *c, u32 d, u32 e, u32 f, u32 g) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; }
-void gsvk_write(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 g, const u32 *h, u32 i) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i; }
+void gsvk_write_rect(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 g, u32 h) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; }
+void gsvk_write(const void *a, u32 b, u32 c) { (void)a; (void)b; (void)c; }
 void gsvk_copy(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 g, u32 h, u32 i, u32 j, u32 k, u32 l, u32 m) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i; (void)j; (void)k; (void)l; (void)m; }
 void gsvk_clut(u32 a, u32 b, u32 c, u32 d, int e, u32 f) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; }
 void gsvk_draw_rows(const u32 *a, const u32 *b, const u32 *c, int d) { (void)a; (void)b; (void)c; (void)d; }
+void gsvk_draw_waves(const u32 *a, const u32 *b, int c, u32 d, u32 e) { (void)a; (void)b; (void)c; (void)d; (void)e; }
 _Noreturn void fatal(const char *fmt, ...) { va_list ap; va_start(ap, fmt); vprintf(fmt, ap); va_end(ap); putchar('\n'); exit(1); }
 
 static int fails, checks;

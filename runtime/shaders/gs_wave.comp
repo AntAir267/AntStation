@@ -1,0 +1,67 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+/* A triangle that reads its own output (gs_vk.c gsvk_draw_waves), one a command (kind 2) and without mipmaps, which
+   gs_raster.c's waves_ok sees to. A shader of its own: as part of gs_draw.comp it slowed the ordinary draws. */
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(constant_id = 1) const uint WAY = 0u;            /* gs_vk.c's WAY_ values; constant 0 is gs_math.glsl's */
+#define WAY_WAVES 0u
+#define WAY_COPY 1u
+#define WAY_SELF 2u
+#define SNAPSHOT (WAY == WAY_COPY)
+#define FOUND (WAY == WAY_SELF)
+uint found_texels(uint sb);
+uint setup[64];                         /* the triangle's setup words, read once */
+#define S(i) setup[i]
+#include "gs_pixel.glsl"
+
+/* WAY_SELF: the frame, 32 or 24 bits a pixel, read as itself. Where a pixel's texels lie, and their weights, depend on
+   nothing drawn: found before the steps, so that a step only reads and blends them. */
+uint texel_at[4];
+double texel_fx, texel_fy;
+void find_texels(uint sb, Uv uv) {
+    double u = uv.u, v = uv.v;
+    if (S(MMAG) != 0u) { precise double uu = u - 0.5LF, vv = v - 0.5LF; u = uu; v = vv; }      /* as sample_with */
+    int x0 = int(floor(u)), y0 = int(floor(v));
+    precise double fx = u - double(x0), fy = v - double(y0);
+    texel_fx = fx; texel_fy = fy;
+    for (int i = 0; i < 4; i++) {
+        int x = wrap_coord(x0 + (i & 1), 1 << S(TW), S(WMS), S(MINU), S(MAXU)), y = wrap_coord(y0 + (i >> 1), 1 << S(TH), S(WMT), S(MINV), S(MAXV));
+        texel_at[i] = wrapa(addr32(S(TBP), S(TBW), uint(x), uint(y), OFF32)) >> 2;
+    }
+}
+uint found_texel(uint sb, uint i) {     /* fetch's PSMCT32 and PSMCT24 */
+    uint raw = mem[texel_at[i]];
+    if (S(TPSM) == PSMCT32) return raw;
+    raw &= 0xffffffu;
+    return raw | ((S(AEM) != 0u && raw == 0u ? 0u : S(TA0)) << 24);
+}
+uint found_texels(uint sb) {
+    if (S(MMAG) == 0u) return found_texel(sb, 0u);
+    return blend4(found_texel(sb, 0u), found_texel(sb, 1u), found_texel(sb, 2u), found_texel(sb, 3u), texel_fx, texel_fy);
+}
+/* WAY_WAVES, WAY_SELF: a wavefront of 8x8 tiles: this dispatch is the tiles with tx + ty = gyo, from tx = gxo on. Inside a
+   tile the same rule holds for pixels: those with the same x + y run together, the sums in rising order. The edges,
+   attributes and u, v depend on nothing drawn, so they are worked out once, before the steps. So is visible(): it reads the
+   pixel's own frame and Z bits, which no other pixel of the triangle writes (gs_raster.c to_gpu: no x past the frame's
+   width, no Z range meeting the frame, no range over 4 MB). What reads the texture stays in the pixel's own step.
+   WAY_COPY: every pixel at once, texels from the snapshot; the tiles from (gxo, gyo) on. */
+void main() {
+    uint tx = pc.gxo + gl_WorkGroupID.x, ty = WAY == WAY_COPY ? pc.gyo + gl_WorkGroupID.y : pc.gyo - tx, lx = gl_LocalInvocationID.x, ly = gl_LocalInvocationID.y;
+    int x = int(tx * 8u + lx), y = int(ty * 8u + ly);
+    uint p = pc.first * 48u, sb = pr[p + 1u] * 64u;
+    for (uint i = 0u; i < 64u; i++) setup[i] = su[sb + i];
+    Cover c;
+    Seen px;
+    Attr at;
+    Uv uv = Uv(0.0LF, 0.0LF, 0.0LF, 0.0LF, 1.0LF);
+    bool hit = in_box(p, x, y) && tri_covers(p, sb, x, y, c) && visible(sb, x, y, c.z, px);
+    if (hit) { at = tri_attrs(p, sb, c); uv = uv_of(sb, at); }
+    if (WAY == WAY_SELF && hit) find_texels(sb, uv);
+    if (WAY == WAY_COPY) {
+        if (hit) shade(sb, x, y, at, px, true, uv);
+    } else for (uint s = 0u; s < 15u; s++) {       /* every invocation takes every step: the barriers need all 64 */
+        if (hit && lx + ly == s) shade(sb, x, y, at, px, true, uv);
+        memoryBarrierBuffer();
+        barrier();
+    }
+}

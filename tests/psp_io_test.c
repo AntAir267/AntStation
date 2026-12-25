@@ -108,6 +108,15 @@ int main(int argc, char **argv) {
     call(hle_sceIoDclose, d, 0);
     CHECK(seen, "Dread f.txt with its mtime");
 
+    /* several images in disc/: game.iso, which set-up makes, else the first by name; whatever order the folder has */
+    static const char *const other[] = {"zz.iso", "another game.iso", "b.ISO", "game.iso.old", "m.iso", "c.iso", "y.iso", "notes.txt"};
+    for (int i = 0; i < 8; i++) { snprintf(p, sizeof p, "%s/disc/%s", root, other[i]); f = fopen(p, "w"); fclose(f); }
+    io_init(disc, save, root);
+    CHECK(!strcmp(strrchr(g_iso, '/'), "/another game.iso"), "no game.iso: opened %s", g_iso);
+    snprintf(p, sizeof p, "%s/disc/game.iso", root); make_iso(p);
+    io_init(disc, save, root);
+    CHECK(!strcmp(strrchr(g_iso, '/'), "/game.iso"), "game.iso among others: opened %s", g_iso);
+
     char cmd[800]; snprintf(cmd, sizeof cmd, "rm -rf '%s'", root); if (system(cmd)) {}
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;

@@ -1,26 +1,32 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-/* CLUT load (gs_mem.c gs_load_clut, after the CPU's CLD decision): the entries into the 512 x
-   16-bit CLUT buffer. One invocation an entry: they go to different
-   halfwords, and two share a word, so each half is put with atomics. */
+/* CLUT load (gs_mem.c gs_load_clut, after the CPU's CLD decision): a whole new CLUT of 512 x 16 bits at word dst, which is
+   the one at src with the loaded entries in it. One invocation a word: two halves, each its entry's colour or the old
+   one. Draws recorded earlier go on using src (gs_vk.c clut_slot). */
 layout(local_size_x = 64) in;
 #include "gs_common.glsl"
-layout(push_constant) uniform PC { uint cbp, cpsm, csm, csa, eight, texclut; } pc;
-void put_clut(uint k, uint v) { k &= 511u; uint sh = (k & 1u) * 16u; atomicAnd(clut[k >> 1], ~(0xffffu << sh)); atomicOr(clut[k >> 1], (v & 0xffffu) << sh); }
+layout(push_constant) uniform PC { uint cbp, cpsm, csm, csa, eight, texclut, src, dst; } pc;
+uint entry(uint rpsm, uint i) {
+    uint x, y, bw = 1u;
+    if (pc.csm != 0u) { bw = pc.texclut & 0x3fu; x = ((pc.texclut >> 6) & 0x3fu) * 16u + i; y = (pc.texclut >> 12) & 0x3ffu; }
+    else if (pc.eight != 0u) { uint j = (i & ~0x18u) | ((i & 0x08u) << 1) | ((i & 0x10u) >> 1); x = j & 15u; y = j >> 4; }
+    else { x = i & 7u; y = i >> 3; }
+    return read_pixel(rpsm, pc.cbp, bw, x, y);
+}
 void main() {
     bool eight = pc.eight != 0u;
     uint entries = eight ? 256u : 16u;
     bool c32 = pc.cpsm == PSMCT32 || pc.cpsm == PSMCT24;
     uint rpsm = c32 ? PSMCT32 : pc.cpsm == PSMCT16S ? PSMCT16S : PSMCT16;
     uint base = eight ? 0u : c32 ? (pc.csa & 15u) * 16u : pc.csa * 16u;
-    uint i = gl_GlobalInvocationID.x;
-    if (i < entries) {
-        uint x, y, bw = 1u;
-        if (pc.csm != 0u) { bw = pc.texclut & 0x3fu; x = ((pc.texclut >> 6) & 0x3fu) * 16u + i; y = (pc.texclut >> 12) & 0x3ffu; }
-        else if (eight) { uint j = (i & ~0x18u) | ((i & 0x08u) << 1) | ((i & 0x10u) >> 1); x = j & 15u; y = j >> 4; }
-        else { x = i & 7u; y = i >> 3; }
-        uint c = read_pixel(rpsm, pc.cbp, bw, x, y);
-        if (c32) { uint slot = (base + i) & 255u; put_clut(slot, c); put_clut(256u + slot, c >> 16); }
-        else put_clut(base + i, c);
+    uint w = gl_GlobalInvocationID.x, v = clut[pc.src + w];
+    for (uint h = 0u; h < 2u; h++) {
+        uint k = w * 2u + h;            /* c32: entry s has its low half at s, its high half at 256 + s */
+        uint i = c32 ? ((k & 255u) - base) & 255u : (k - base) & 511u;
+        if (i >= entries) continue;
+        uint c = entry(rpsm, i);
+        if (c32 && k >= 256u) c >>= 16;
+        v = h == 0u ? (v & 0xffff0000u) | (c & 0xffffu) : (v & 0xffffu) | (c << 16);
     }
+    clut[pc.dst + w] = v;
 }

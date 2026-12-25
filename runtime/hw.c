@@ -173,7 +173,12 @@ static u64 rd(u32 a, int size) {
 static void wr(u32 a, u64 v, int size) {
     u32 ph = a & 0x1fffffffu;
     u8 *vm = vu_mem_ptr(ph);
-    if (vm) { memcpy(vm, &v, size); return; }
+    if (vm) {
+        memcpy(vm, &v, size);
+        void vu_micro_written(int n, u32 addr, u32 size);   /* VU1's program memory written by the EE itself: as an upload does */
+        if (ph - 0x11008000u < 0x4000u) vu_micro_written(1, ph - 0x11008000u, (u32)size);
+        return;
+    }
     if ((ph & 0x1fffe000u) == 0x12000000u) {                    /* GS privileged registers (64-bit) */
         if (size == 8) gs_priv_write(ph, v);
         else {

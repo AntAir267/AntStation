@@ -1,16 +1,21 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-/* Host -> local transfer pixels (gs_mem.c put_pixel): pixel i of the batch is pixel start + i of the
-   TRXREG rectangle, values already decoded by the CPU (24-bit carry, 4-bit nibbles). serial = 1:
-   the rectangle is wider than its buffer or wraps, so two of its pixels can share a word; one
+/* Host -> local transfer pixels (gs_vk.c gsvk_write): pixel i of the command is pixel start + i of the
+   TRXREG rectangle, packed as the transfer brought them, bits (4, 8, 16 or 32) each. serial = 1: the
+   rectangle is wider than its buffer or wraps, so two of its pixels can share a word; one
    invocation writes them in order and the last one wins, as on the CPU. */
 layout(local_size_x = 64) in;
 #include "gs_common.glsl"
 layout(std430, set = 0, binding = 5) readonly buffer Data { uint data[]; };
-layout(push_constant) uniform PC { uint dbp, dbw, dpsm, dsax, dsay, rrw, start, count, off, serial; } pc;
+layout(push_constant) uniform PC { uint dbp, dbw, dpsm, dsax, dsay, rrw, start, count, off, serial, bits; } pc;
+uint value(uint i) {                    /* the first pixel lowest in its word; none straddles two */
+    if (pc.bits == 32u) return data[pc.off + i];
+    const uint b = i * pc.bits;
+    return (data[pc.off + (b >> 5)] >> (b & 31u)) & ((1u << pc.bits) - 1u);
+}
 void put1(uint i) {
     uint n = pc.start + i, x = n % pc.rrw, y = n / pc.rrw;
-    write_pixel(pc.dpsm, pc.dbp, pc.dbw, (pc.dsax + x) & 0x7ffu, (pc.dsay + y) & 0x7ffu, data[pc.off + i]);
+    write_pixel(pc.dpsm, pc.dbp, pc.dbw, (pc.dsax + x) & 0x7ffu, (pc.dsay + y) & 0x7ffu, value(i));
 }
 void main() {
     /* 1D index over a 2D grid of groups (a dimension holds at most 65,535 groups) */

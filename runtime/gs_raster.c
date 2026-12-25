@@ -212,15 +212,30 @@ static u32 z_max(u32 psm) {
 }
 
 u64 g_gs_pixels;                        /* PS2_PERF (kernel.c, F&F side): pixels visited (before the scissor test) */
-static void shade(const Setup *s, int x, int y, const Attr *at) {
+/* The tests that need no colour: scissor, SCANMSK, destination alpha, Z (az: the pixel's, before the clamp). A failure stops
+   every write, so they come before the attributes and the texture; the alpha test, which needs the texture's alpha,
+   comes after. z: the Z to write; dst: the frame's pixel, if DATE has read it. */
+static inline int visible(const Setup *s, int x, int y, double az, u32 *z, u32 *dst) {
     g_gs_pixels++;
-    if (x < s->scax0 || x > s->scax1 || y < s->scay0 || y > s->scay1) return;
-    if (s->scanmsk == 2 && !(y & 1)) return;
-    if (s->scanmsk == 3 && (y & 1)) return;
+    if (x < s->scax0 || x > s->scax1 || y < s->scay0 || y > s->scay1) return 0;
+    if (s->scanmsk == 2 && !(y & 1)) return 0;
+    if (s->scanmsk == 3 && (y & 1)) return 0;
     u32 zmax = z_max(s->zpsm);
-    double zf = at->z < 0 ? 0 : at->z > (double)zmax ? (double)zmax : at->z;
-    u32 z = (u32)zf;
+    double zf = az < 0 ? 0 : az > (double)zmax ? (double)zmax : az;
+    *z = (u32)zf;
+    *dst = 0;
+    if (s->date) {
+        *dst = read_frame(s, x, y);
+        if (((*dst & 0x80000000u) != 0) != s->datm) return 0;
+    }
+    if (!s->zte || s->ztst == 1) return 1;                  /* ALWAYS */
+    if (s->ztst == 0) return 0;                             /* NEVER */
+    u32 old = gs_read_pixel(s->zpsm, s->zbp, s->fbw, (u32)x, (u32)y) & zmax;
+    return s->ztst == 2 ? *z >= old : *z > old;
+}
 
+/* a pixel that visible() let through, from its attributes on */
+static void shade_visible(const Setup *s, int x, int y, const Attr *at, u32 z, u32 dst) {
     int r = (int)at->r, g = (int)at->g, b = (int)at->b, a = (int)at->a;
     if (s->tme) {
         double u, v, nu = 0, nv = 0, q = 1;
@@ -283,28 +298,9 @@ static void shade(const Setup *s, int x, int y, const Attr *at) {
         }
     }
 
-    u32 dst = 0;
-    int have_dst = 0;
-    if (s->date) {
-        dst = read_frame(s, x, y);
-        have_dst = 1;
-        if (((dst & 0x80000000u) != 0) != s->datm) return;
-    }
-    if (s->zte) {
-        u32 old = gs_read_pixel(s->zpsm, s->zbp, s->fbw, (u32)x, (u32)y) & zmax;
-        int pass;
-        switch (s->ztst) {
-        case 0: pass = 0; break;
-        case 1: pass = 1; break;
-        case 2: pass = z >= old; break;
-        default: pass = z > old; break;
-        }
-        if (!pass) return;
-    }
-
     if (write_fb) {
         if (s->abe && (!s->pabe || (a & 0x80))) {
-            if (!have_dst) dst = read_frame(s, x, y);
+            if (!s->date) dst = read_frame(s, x, y);
             int cd[3] = { (int)(dst & 0xffu), (int)((dst >> 8) & 0xffu), (int)((dst >> 16) & 0xffu) };
             int cs[3] = { r, g, b };
             int ad = (int)(dst >> 24);
@@ -334,6 +330,10 @@ static void shade(const Setup *s, int x, int y, const Attr *at) {
         write_frame(s, x, y, (u32)r | ((u32)g << 8) | ((u32)b << 16) | (out_a << 24), mask);
     }
     if (write_z && s->zte) gs_write_pixel(s->zpsm, s->zbp, s->fbw, (u32)x, (u32)y, z);
+}
+static void shade(const Setup *s, int x, int y, const Attr *at) {
+    u32 z, dst;
+    if (visible(s, x, y, at->z, &z, &dst)) shade_visible(s, x, y, at, z, dst);
 }
 
 /* Base pointer and buffer width of mip levels 0-6 (TEX0, TEX1 MTBA, MIPTBP1/2). MIPTBP1 holds
@@ -496,6 +496,9 @@ static void triangle(const Setup *s, const GsVertex *v) {
             if (!edge_in(e[0], gx[0], gy[0]) || !edge_in(e[1], gx[1], gy[1]) || !edge_in(e[2], gx[2], gy[2])) continue;
             double w1 = (double)e[1] * inv, w2 = (double)e[2] * inv, w0 = (double)e[0] * inv;
             Attr p;
+            u32 z, dst;
+            p.z = a[0].z + (a[1].z - a[0].z) * w1 + (a[2].z - a[0].z) * w2;
+            if (!visible(s, (int)x, (int)y, p.z, &z, &dst)) continue;
             /* colour, fog and depth as the first vertex plus weighted differences, so a value equal at
                all three vertices comes out exactly (the original's note: God of War II's shadow counts) */
             p.r = a[0].r + (a[1].r - a[0].r) * w1 + (a[2].r - a[0].r) * w2;
@@ -503,11 +506,10 @@ static void triangle(const Setup *s, const GsVertex *v) {
             p.b = a[0].b + (a[1].b - a[0].b) * w1 + (a[2].b - a[0].b) * w2;
             p.a = a[0].a + (a[1].a - a[0].a) * w1 + (a[2].a - a[0].a) * w2;
             p.f = a[0].f + (a[1].f - a[0].f) * w1 + (a[2].f - a[0].f) * w2;
-            p.z = a[0].z + (a[1].z - a[0].z) * w1 + (a[2].z - a[0].z) * w2;
             p.s = a[0].s * w0 + a[1].s * w1 + a[2].s * w2;
             p.t = a[0].t * w0 + a[1].t * w1 + a[2].t * w2;
             p.q = a[0].q * w0 + a[1].q * w1 + a[2].q * w2;
-            shade(s, (int)x, (int)y, &p);
+            shade_visible(s, (int)x, (int)y, &p, z, dst);
         }
     }
 }
@@ -529,9 +531,11 @@ static void sprite(const Setup *s, const GsVertex *v) {
         double ty = dy != 0 ? ((double)y * 16 - (double)Y0) / dy : 0;
         at.t = a.t + (b.t - a.t) * ty;
         for (int x = minx; x <= maxx; x++) {
+            u32 z, dst;
+            if (!visible(s, x, y, at.z, &z, &dst)) continue;
             double tx = dx != 0 ? ((double)x * 16 - (double)X0) / dx : 0;
             at.s = a.s + (b.s - a.s) * tx;
-            shade(s, x, y, &at);
+            shade_visible(s, x, y, &at, z, dst);
         }
     }
 }
@@ -635,7 +639,7 @@ static int rows_past_width(u32 bw, u32 psm, u32 ureach) {
    Sprite: the texels of its own end pixels, with sprite()'s arithmetic, operation for operation. Each operation's
    rounding keeps order (a <= b gives round(a) <= round(b)), so the two bound every pixel between them exactly: no margin,
    which would push a sprite starting at texel 0 below it.
-   (No step may be fused: -ffp-contract=off here, `precise` and an exact ddiv in gs_draw.comp, which gsvk's self-test checks.)
+   (No step may be fused: -ffp-contract=off here, `precise` and an exact ddiv in gs_pixel.glsl, which gsvk's self-test checks.)
    Triangle: with every Q above 0, S/Q inside it stays between the vertices' values; the weights' own rounding
    can pass a vertex by far less than the 1e-6 texel allowed for it. With one Q for all three the texel is also linear
    in x and y, so the pixels' own rectangle (px, py) bounds it more tightly: a 480-row copy reads row 479 last, not
@@ -785,12 +789,13 @@ static int self_bands(const Setup *s, const GsVertex *v, int miny, int maxy, int
     return n;
 }
 
-/* A triangle reading its own output: does every pixel read only texels at or before it in both x and y, or only at or
-   after it in both? Then tiles in waves draw it exactly (gsvk_draw_waves). Needs the texture to be the frame's own
-   layout (gs_rows_related) and one Q, which makes the texel's distance from its pixel linear: the
+/* A triangle reading its own output: does every pixel read only texels at or before it in both x and y (WAVES_BACK), or
+   only at or after it in both (WAVES_AHEAD)? Then gsvk_draw_waves draws it exactly. 0: neither. Needs the texture to be
+   the frame's own layout (gs_rows_related) and one Q, which makes the texel's distance from its pixel linear: the
    vertices' distances bound every pixel's, since a drawn pixel lies inside the triangle (its weights are 0
    to 1 and add up to 1, so rounding moves the texel by far less than eps). Thrill Drive 3's glow: a 640x480 strip over
-   itself a pixel up and left of the picture, then one in place. */
+   itself a pixel up and left of the picture (WAVES_AHEAD), then one in place (WAVES_BACK). */
+enum { WAVES_BACK = 1, WAVES_AHEAD };
 static int waves_ok(const Setup *s, const GsVertex *v, const int p0[2], const int p1[2], u32 ureach) {
     int shift = 0, before = 1, after = 1;
     if (s->mip || s->tbw != s->fbw || ureach >= s->tbw * 64u || !gs_rows_related(s->fbp, s->fpsm, s->tbp, s->tpsm, s->fbw, &shift)) return 0;
@@ -820,7 +825,7 @@ static int waves_ok(const Setup *s, const GsVertex *v, const int p0[2], const in
         if (last > H && H + sh < p1[axis]) f = 0;           /* ... or left or up */
         before &= b; after &= f;
     }
-    return before || after;
+    return after ? WAVES_AHEAD : before ? WAVES_BACK : 0;
 }
 
 /* 1: the GPU took it (or there was nothing to draw); 0: the CPU must draw it */
@@ -828,6 +833,7 @@ extern u64 g_gsvk_cpu_why[6];           /* gs_vk.c, PS2_GSVK_PROF */
 static int to_gpu(const Setup *s, const GsVertex *v, int count) {
     u32 prim = g_gs.prim & 7u, kind;
     s64 minx, maxx, miny, maxy;
+    double inv = 0;                     /* 1 / area, as triangle() works it out: gs_draw has set round to nearest */
     if (prim >= 3 && prim <= 5 && count >= 3) {
         kind = 2;
         s64 X[3], Y[3];
@@ -836,6 +842,8 @@ static int to_gpu(const Setup *s, const GsVertex *v, int count) {
         for (int i = 1; i < 3; i++) { if (X[i] < lx) lx = X[i]; if (X[i] > hx) hx = X[i]; if (Y[i] < ly) ly = Y[i]; if (Y[i] > hy) hy = Y[i]; }
         minx = imax(s->scax0, (int)ceil_div(lx, 16)); maxx = imin(s->scax1, (int)ceil_div(hx, 16) - 1);
         miny = imax(s->scay0, (int)ceil_div(ly, 16)); maxy = imin(s->scay1, (int)ceil_div(hy, 16) - 1);
+        const s64 area = (X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]);
+        if (area) inv = 1.0 / (double)(area > 0 ? area : -area);
     } else if (prim == 6) {
         kind = 3;
         s64 X0 = (s64)v[0].x - s->ofx, Y0 = (s64)v[0].y - s->ofy, X1 = (s64)v[1].x - s->ofx, Y1 = (s64)v[1].y - s->ofy;
@@ -850,6 +858,7 @@ static int to_gpu(const Setup *s, const GsVertex *v, int count) {
     u32 su[64], pr[48] = { 0 };
     pack_setup(s, su);
     pr[0] = kind; pr[2] = (u32)minx; pr[3] = (u32)maxx; pr[4] = (u32)miny; pr[5] = (u32)maxy;
+    memcpy(&pr[6], &inv, 8);
     for (int i = 0; i < (kind == 2 ? 3 : 2); i++) pack_vertex(&v[i], &pr[8 + 13 * i]);
     int zu = z_used(s);
     /* batches keep one Z use: a draw that touches no Z never shares a batch with one that does */
@@ -910,7 +919,8 @@ static int to_gpu(const Setup *s, const GsVertex *v, int count) {
         static int nowave = -1;         /* PS2_GSVK_NOWAVE=1: serially, as before (comparison) */
         if (nowave < 0) nowave = getenv("PS2_GSVK_NOWAVE") != NULL;
         const int p0[2] = { (int)minx, (int)miny }, p1[2] = { (int)maxx, (int)maxy };
-        if (!nowave && waves_ok(s, v, p0, p1, ur)) { gsvk_draw_waves(su, pr); return 1; }
+        const int way = nowave ? 0 : waves_ok(s, v, p0, p1, ur);
+        if (way) { gsvk_draw_waves(su, pr, way == WAVES_AHEAD, tlo, thi); return 1; }
     }
     gsvk_draw(su, pr, key, wlo, whi, tlo, thi);
     return 1;
@@ -958,6 +968,7 @@ static void draw(const GsVertex *v, int count);
    thread's rounding, so its pictures stay as before: nearest moves TXR0's menu text a pixel left in
    places, and which one a PS2 draws is open (a PCSX2 software-renderer comparison decides it). */
 void gs_draw(const GsVertex *v, int count) {
+    gs_touched();
     gsvk_init();
     if (!g_gsvk) { draw(v, count); return; }
     unsigned csr = _mm_getcsr();

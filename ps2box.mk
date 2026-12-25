@@ -63,7 +63,7 @@ $(O)/anttools/%.o: $(ANTTOOLS)/util/%.c $(ANTTOOLS)/util/ant_util.h
 $(O)/gen/vu_progs.o: $(PS2BOX)/runtime/vu_ops.h $(PS2BOX)/runtime/vu.h $(PS2BOX)/runtime/kernel.h
 # the Vulkan GS's compute shaders (runtime/shaders/*.comp) as SPIR-V arrays gs_vk.c includes
 GLSLANG ?= glslangValidator
-GSVK_SHADERS := gs_draw gs_write gs_copy gs_clut gs_selftest
+GSVK_SHADERS := gs_draw gs_wave gs_write gs_copy gs_clut gs_selftest
 $(O)/rt/gsvk_spv.h: $(wildcard $(PS2BOX)/runtime/shaders/*)
 	@mkdir -p $(O)/rt
 	for s in $(GSVK_SHADERS); do $(GLSLANG) -V --target-env vulkan1.2 --vn spv_$$s -o $(O)/rt/$$s.spv.h $(PS2BOX)/runtime/shaders/$$s.comp > $(O)/rt/$$s.glslang.log || { cat $(O)/rt/$$s.glslang.log; exit 1; }; done
@@ -73,7 +73,7 @@ $(O)/rt/gs_vk.o: RTFLAGS += -I$(O)/rt
 # GSVK_SMALL=1: tiny command, primitive, setup and transfer arrays, so check mode fills every one of
 # them many times a frame (a game's fill test); never for play
 ifeq ($(GSVK_SMALL),1)
-$(O)/rt/gs_vk.o: RTFLAGS += -DMAX_CMDS=64u -DMAX_PRIMS=48u -DMAX_SETUPS=6u -DMAX_DATA=4096u -DBATCH_PRIMS=40u -DMAX_BINS=600u -DFLUSH_CMDS=6u
+$(O)/rt/gs_vk.o: RTFLAGS += -DMAX_CMDS=64u -DMAX_PRIMS=48u -DMAX_SETUPS=6u -DMAX_DATA=4096u -DBATCH_PRIMS=40u -DMAX_BINS=600u -DFLUSH_CMDS=6u -DCLUT_VERS=4u
 endif
 $(O)/$(BIN): $(GEN_OBJ) $(RT_OBJ) $(GAME_OBJ)
 	$(CC) -g -rdynamic -o $@ $^ $(LIBS)

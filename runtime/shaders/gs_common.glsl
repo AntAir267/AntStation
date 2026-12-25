@@ -7,7 +7,7 @@
 
 layout(std430, set = 0, binding = 0) coherent buffer Mem { uint mem[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Swz { uint swz[]; };
-layout(std430, set = 0, binding = 2) coherent buffer Clut { uint clut[]; };   /* 512 x 16 bits */
+layout(std430, set = 0, binding = 2) coherent buffer Clut { uint clut[]; };   /* 512 x 16 bits, CLUT_VERS times (gs_vk.c) */
 
 #define OFF32 0u
 #define OFFZ32 2048u
@@ -38,9 +38,19 @@ uint page_address(uint bp, uint bw, uint x, uint y, uint pw, uint ph) {
     return bp * 256u + ((x / pw) + (y / ph) * per_row) * 8192u;
 }
 uint wrapa(uint a) { return a & 0x3fffffu; }
-uint get32(uint a) { return mem[wrapa(a) >> 2]; }
-uint get16(uint a) { a = wrapa(a); return (mem[a >> 2] >> ((a & 2u) * 8u)) & 0xffffu; }
-uint get8(uint a) { a = wrapa(a); return (mem[a >> 2] >> ((a & 3u) * 8u)) & 0xffu; }
+/* The snapshot: a triangle that reads only what it hasn't drawn over yet takes its texels from a copy of GS memory made
+   just before it (gs_vk.c gsvk_draw_waves). A shader that can draw so defines SNAPSHOT, true when it does; frame and Z
+   are read from GS memory itself all the same. */
+#ifdef SNAPSHOT
+layout(std430, set = 0, binding = 7) readonly buffer Snap { uint snap[]; };
+bool in_texel = false;
+uint word(uint i) { return SNAPSHOT && in_texel ? snap[i] : mem[i]; }
+#else
+#define word(i) mem[i]
+#endif
+uint get32(uint a) { return word(wrapa(a) >> 2); }
+uint get16(uint a) { a = wrapa(a); return (word(a >> 2) >> ((a & 2u) * 8u)) & 0xffffu; }
+uint get8(uint a) { a = wrapa(a); return (word(a >> 2) >> ((a & 3u) * 8u)) & 0xffu; }
 void put_bits(uint a, uint mask, uint v) {       /* a: any byte of the word; mask/v in the word's bits */
     uint w = wrapa(a) >> 2;
     if (mask == 0xffffffffu) { mem[w] = v; return; }
@@ -73,6 +83,16 @@ uint read_pixel(uint psm, uint bp, uint bw, uint x, uint y) {
     default: return get32(addr32(bp, bw, x, y, OFF32));
     }
 }
+#ifdef SNAPSHOT
+uint read_texel(uint psm, uint bp, uint bw, uint x, uint y) {
+    in_texel = true;
+    uint v = read_pixel(psm, bp, bw, x, y);
+    in_texel = false;
+    return v;
+}
+#else
+#define read_texel read_pixel
+#endif
 
 void put16a(uint a, uint v) { a = wrapa(a); uint sh = (a & 2u) * 8u; put_bits(a, 0xffffu << sh, (v & 0xffffu) << sh); }
 void put8a(uint a, uint v) { a = wrapa(a); uint sh = (a & 3u) * 8u; put_bits(a, 0xffu << sh, (v & 0xffu) << sh); }
@@ -102,14 +122,15 @@ void write_pixel(uint psm, uint bp, uint bw, uint x, uint y, uint v) {
     }
 }
 
-uint clut_color(uint cpsm, uint index) {        /* gs_mem.c gs_clut_color: 512 x 16 bits */
+uint clut_color(uint ver, uint cpsm, uint index) {        /* gs_mem.c gs_clut_color: 512 x 16 bits; ver: which CLUT of the ring */
+    uint at = ver * 256u;
     if (cpsm == PSMCT32 || cpsm == PSMCT24) {
         uint i = index & 255u;
-        uint lo = (clut[i >> 1] >> ((i & 1u) * 16u)) & 0xffffu;
+        uint lo = (clut[at + (i >> 1)] >> ((i & 1u) * 16u)) & 0xffffu;
         uint j = 256u + i;
-        uint hi = (clut[j >> 1] >> ((j & 1u) * 16u)) & 0xffffu;
+        uint hi = (clut[at + (j >> 1)] >> ((j & 1u) * 16u)) & 0xffffu;
         return lo | (hi << 16);
     }
     uint k = index & 511u;
-    return (clut[k >> 1] >> ((k & 1u) * 16u)) & 0xffffu;
+    return (clut[at + (k >> 1)] >> ((k & 1u) * 16u)) & 0xffffu;
 }

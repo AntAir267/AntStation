@@ -19,6 +19,7 @@ tools/
   insntest.py     instruction check against PCSX2 (test ELF of a game's own encodings)
   pcsx2run.sh     runs the flatpak PCSX2 headless with its own config; guards the user's PCSX2.ini
   ghcheck.py      Ghidra cross-check of discovery
+  install.py      sets up a player's own copy: checks the disc image, takes the game's program out of it (config/game.py names the disc)
   chdiso.py       read/extract/verify a CD-type CHD; `iso` writes the 2048-byte image
   ps2elf.py       ELF sections, VU1 overlay table (.DVP.ovlytab)
   eedis.py        instruction survey/disassembly (no rabbitizer needed)

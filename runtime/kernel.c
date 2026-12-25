@@ -158,7 +158,9 @@ static void thread_arm(Thread *t) {
 }
 
 /* --------------------------------------------------------------------------- interrupts */
-typedef struct Handler { int used, cause, enabled; u32 fn, next, arg; } Handler;
+/* gp: the caller's $gp, which the EE kernel keeps with each handler and alarm and gives back when it runs them; a program
+   made of several images has several (Thrill Drive 3: boot 0x1b44f70, game 0x4a70f0) */
+typedef struct Handler { int used, cause, enabled; u32 fn, next, arg, gp; } Handler;
 #define MAX_HANDLERS 64
 static Handler intc_h[MAX_HANDLERS], dmac_h[MAX_HANDLERS];
 static u32 intc_mask, dmac_mask;
@@ -181,12 +183,11 @@ static u32 call_guest(u32 fn, u32 a0, u32 a1, u32 a2, u32 gp) {
     return (u32)c->r[2].d[0];
 }
 
-static u32 main_gp;
 static void run_handlers(Handler *hs, int cause) {
     for (int i = 0; i < MAX_HANDLERS; i++) {
         Handler *h = &hs[i];
         if (!h->used || !h->enabled || h->cause != cause) continue;
-        u32 r = call_guest(h->fn, cause, h->arg, 0, main_gp);
+        u32 r = call_guest(h->fn, cause, h->arg, 0, h->gp);
         if (r == 0) break;                 /* [guess: 0 stops the chain] */
     }
 }
@@ -201,7 +202,7 @@ u32 k_intc_stat(void) { return intc_stat_latch; }
 void k_intc_ack(u32 bits) { intc_stat_latch &= ~bits; }
 
 /* alarms: SetAlarm(hsyncs, handler, arg) */
-typedef struct Alarm { int used; u64 due_us; u32 fn, arg, time; } Alarm;
+typedef struct Alarm { int used; u64 due_us; u32 fn, arg, time, gp; } Alarm;
 #define MAX_ALARMS 64
 static Alarm alarms[MAX_ALARMS];
 
@@ -321,7 +322,7 @@ static void deliver(void) {
         Alarm *a = &alarms[i];
         if (a->used && now >= a->due_us) {
             a->used = 0;
-            call_guest(a->fn, i + 1, a->time, a->arg, main_gp);
+            call_guest(a->fn, i + 1, a->time, a->arg, a->gp);
         }
     }
     hw_timers_poll(now);
@@ -344,7 +345,7 @@ static void deliver(void) {
 /* Deci2Call: Sony's debugger link, which some libraries print through (sceTty: open, send, then poll until the "sent" event comes).
    There is no debugger, so the printed text goes to the log and the events come as if one had taken it [verified: Thrill Drive 3's
    0x169428 (the handler: 3 = ready for data, 4 = all sent) and 0x1695c0]. */
-typedef struct Deci2 { int used, pending; u32 handler, opt, left; int head; } Deci2;
+typedef struct Deci2 { int used, pending; u32 handler, opt, left, gp; int head; } Deci2;
 static Deci2 deci2[8];
 static int deci2_now = -1;                           /* the socket whose handler runs */
 static void deci2_text(const u8 *s, u32 n) {
@@ -370,9 +371,9 @@ static void deci2_events(CPU *caller) {
                 memset(&h, 0, sizeof h); VF0_FIX((&h));
                 h.fcr31 = 0x01000001;
                 h.r[4].d[0] = (u64)ev; h.r[6].d[0] = SX32(d->opt);
-                h.r[28] = caller->r[28]; h.r[29].d[0] = SX32(((u32)caller->r[29].d[0] - 0x100) & ~15u);
+                h.r[28].d[0] = SX32(d->gp); h.r[29].d[0] = SX32(((u32)caller->r[29].d[0] - 0x100) & ~15u);
                 in_irq++; guest_fn(d->handler)(&h); in_irq--;
-            } else call_guest(d->handler, (u32)ev, 0, d->opt, main_gp);
+            } else call_guest(d->handler, (u32)ev, 0, d->opt, d->gp);
             if (ev == 4) break;
             if (d->left == before) d->left = 0;     /* it had nothing (more) to send */
         }
@@ -385,7 +386,7 @@ static int deci2_call(CPU *c, int fn, u32 param) {
     switch (fn) {
     case 1:                                          /* open {protocol, opt, handler, buffer} */
         for (int i = 0; i < 8; i++) if (!deci2[i].used) {
-            deci2[i] = (Deci2){ .used = 1, .opt = RDF32(param + 4), .handler = RDF32(param + 8) };
+            deci2[i] = (Deci2){ .used = 1, .opt = RDF32(param + 4), .handler = RDF32(param + 8), .gp = (u32)c->r[28].d[0] };
             LOG("Deci2: protocol %#x opened: what it prints goes to the log", s);
             return i + 1;
         }
@@ -436,7 +437,6 @@ static void sys_setup_thread(CPU *c) {
     if (stack == 0xffffffffu) stack = RAM_SIZE - size;
     Thread *t = cur;
     t->gp = gp; t->stack = stack; t->stack_size = size;
-    main_gp = gp;
     if (args) {      /* argc = 1, argv[0] = the boot path */
         char path[64];
         int n = snprintf(path, sizeof path, "cdrom0:\\%s;1", g_game.boot);
@@ -485,8 +485,9 @@ void guest_syscall(CPU *c, u32 pc) {
         int i;
         for (i = 1; i < MAX_HANDLERS && hs[i].used; i++) {}
         if (i == MAX_HANDLERS) { RET(-1); break; }
-        hs[i] = (Handler){ 1, (int)A0, 1, A1, A2, T0 };
-        TRACE("Add%sHandler(%d, %08x) -> %d", num == 0x10 ? "Intc" : "Dmac", A0, A1, i);
+        hs[i] = (Handler){ 1, (int)A0, 1, A1, A2, T0, (u32)c->r[28].d[0] };
+        TRACE("Add%sHandler(%d, %08x) $gp %08x -> %d", num == 0x10 ? "Intc" : "Dmac", A0, A1, hs[i].gp, i);
+        if (!hs[i].gp) LOG("Add%sHandler(%d, %08x): registered with $gp 0, and runs with that", num == 0x10 ? "Intc" : "Dmac", A0, A1);
         RET(i); break;
     }
     case 0x11: case 0x13: {                                                     /* Remove...Handler */
@@ -502,7 +503,7 @@ void guest_syscall(CPU *c, u32 pc) {
         int i;
         for (i = 0; i < MAX_ALARMS && alarms[i].used; i++) {}
         if (i == MAX_ALARMS) { RET(-1); break; }
-        alarms[i] = (Alarm){ 1, k_now_us() + (u64)(A0 * HSYNC_US), A1, A2, A0 };
+        alarms[i] = (Alarm){ 1, k_now_us() + (u64)(A0 * HSYNC_US), A1, A2, A0, (u32)c->r[28].d[0] };
         RET(i + 1); break;
     }
     case 0x19: case 0x1f: if (A0 >= 1 && A0 <= MAX_ALARMS) alarms[A0 - 1].used = 0; RET(0); break;
